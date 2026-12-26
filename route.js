@@ -3,7 +3,8 @@ const KX = 78720, KY = 111200;
 export const dist = (a, b) => Math.hypot((a[0] - b[0]) * KX, (a[1] - b[1]) * KY);
 // OSM spells some names two ways (Echaillon / Échaillon)
 export const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-export const closeKey = e => e.k === 'l' ? 'l' + e.w : 'p' + (norm(e.n) || e.w);
+// A piste closes as a whole, by name. "Stade" is not a name: four race courses on different slopes are called that.
+export const closeKey = e => e.k === 'l' ? 'l' + e.w : 'p' + (norm(e.n) && norm(e.n) !== 'stade' ? norm(e.n) : e.w);
 
 // The user sets the speed for blues, measured along the slope. Reds -10 %, blacks -50 %.
 // Greens carry no percentage of their own: they are slow because they are flat, and gravity below takes care of that.
@@ -82,6 +83,30 @@ export function snap(g, p, { only, max = 400 } = {}) {
   return best && best.dist <= max ? best : null;
 }
 
+/**
+ * Places to continue from when standing on a piste that is marked closed: the nearest point of every open piste or lift around,
+ * reached on foot. The very nearest one may lead nowhere, so the caller tries them all. An open place is returned as is.
+ */
+function aroundClosed(g, p, { closed, maxD = 3 }, end) {
+  if (p.node != null || !closed?.has(closeKey(g.edges[p.e]))) return [p];
+  const at = p.at ?? p.pt, near = new Map();
+  for (const e of g.edges) {
+    if (e.k === 'w' || closed.has(closeKey(e)) || (e.k === 'p' && (e.d ?? 0) > maxD)) continue;
+    const s = snap(g, at, { max: 500, only: x => x === e }), k = closeKey(e);
+    if (s && !(near.get(k)?.dist <= s.dist)) near.set(k, s);
+  }
+  const l = [...near.values()].sort((a, b) => a.dist - b.dist).slice(0, 12);
+  return l.length ? l.map(s => ({ ...p, ...s, off: s.dist, at, up: Math.max(0, end ? p.z - s.z : s.z - p.z) })) : [p];
+}
+/** Like route(), but gets you off a closed piste (or to a restaurant on one) on foot, by whichever open piste is quickest. */
+export function routeAround(g, from, to, opts) {
+  let best = null;
+  for (const a of aroundClosed(g, from, opts)) for (const b of to.at ? aroundClosed(g, to, opts, true) : [to]) {
+    const r = route(g, a, b, opts); if (r && !(best?.sec <= r.sec)) best = Object.assign(r, { from: a, to: b });
+  }
+  return best;
+}
+
 function cut(line, t0, t1) { // part of a polyline between two fractions
   const L = line.slice(1).map((p, i) => dist(line[i], p)), T = L.reduce((a, b) => a + b, 0) || 1;
   const at = t => { let s = t * T, i = 0; while (i < L.length - 1 && s > L[i]) s -= L[i++]; const u = L[i] ? Math.min(1, s / L[i]) : 0, a = line[i], b = line[i + 1]; return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]; };
@@ -117,13 +142,14 @@ function heap() { // smallest .sec first
 /**
  * Fastest route. opts: maxD 0..3, speed km/h on blues, queue seconds per lift, closed Set of closeKey,
  * per: season period, dep: departure in seconds since midnight, or null to ignore opening hours,
+ * only: Set of edge numbers, to follow a given path and nothing else (a shared route),
  * late: true to allow missed lifts (they come back with a negative margin, to explain why there is no route).
  * A lift counts as reachable when even the slow estimate gets there before the last ride. So every place keeps several
  * candidates: a later arrival can still win if its slow estimate is better.
  */
 export function route(g, from, to, opts) {
-  const { maxD = 3, speed = 60, queue = 180, closed = new Set(), per = -1, dep = null, late = false } = opts;
-  const ok = e => !closed.has(closeKey(e)) && !(e.k === 'p' && (e.d ?? 0) > maxD);
+  const { maxD = 3, speed = 60, queue = 180, closed = new Set(), per = -1, dep = null, late = false, only = null } = opts;
+  const ok = e => only ? only.has(e.i) : !closed.has(closeKey(e)) && !(e.k === 'p' && (e.d ?? 0) > maxD);
   const N = g.nodes.length, best = new Float64Array(N + 1).fill(Infinity), Q = heap();
   const fe = g.edges[from.e], te = g.edges[to.e], goal = to.node ?? N;
   const go = (l, node, e, t0, t1) => {
@@ -135,8 +161,8 @@ export function route(g, from, to, opts) {
     const n = { node, prev: l, e, dir, t0, t1, s, h, v: r.v, sec: at(l.sec) + s + q, lo: at(l.lo) + s * FAST[e.k] + q * FAST.q, hi: at(l.hi) + s * SLOW[e.k] + q * SLOW.q };
     if (n.hi < best[node]) Q.push(n);
   };
-  const walkIn = from.off > 15 ? from.off : 0, walkOut = to.off > 15 ? to.off : 0; // metres off the network, at 1 m/s
-  const start = { v: 0, node: from.node ?? -1, sec: walkIn, lo: walkIn, hi: walkIn * SLOW.w };
+  const off = p => p.off > 15 ? p.off : 0, walk = p => off(p) && off(p) + (p.up ?? 0) * 6; // metres off the network; seconds at 1 m/s, +6 s per metre climbed
+  const tIn = walk(from), tOut = walk(to), start = { v: 0, node: from.node ?? -1, sec: tIn, lo: tIn, hi: tIn * SLOW.w };
   if (from.node != null) Q.push(start);
   else { // already standing on this piste, so it is usable whatever the filter says
     go(start, fe.b, fe, from.t, 1);
@@ -158,11 +184,11 @@ export function route(g, from, to, opts) {
   if (!end) return null;
   const legs = []; for (let l = end; l.prev; l = l.prev) legs.unshift(l);
 
-  const steps = [], onFoot = (m, line) => ({ k: 'w', n: null, d: null, len: m, dz: 0, sec: m, line });
+  const steps = [], onFoot = (m, sec, line) => ({ k: 'w', n: null, d: null, len: m, dz: 0, sec, line, keys: [] });
   for (const l of legs) {
     const { e, dir } = l, lo = Math.min(l.t0, l.t1), hi = Math.max(l.t0, l.t1);
     const line = cut(e.g, lo, hi); if (dir < 0) line.reverse();
-    const s = { k: e.k, n: e.n, d: e.d, type: e.t, est: e.est, down: e.k === 'l' && dir < 0, len: e.len * (hi - lo), dz: (e.z[1] - e.z[0]) * (l.t1 - l.t0), sec: l.s, line };
+    const s = { k: e.k, n: e.n, d: e.d, type: e.t, est: e.est, down: e.k === 'l' && dir < 0, len: e.len * (hi - lo), dz: (e.z[1] - e.z[0]) * (l.t1 - l.t0), sec: l.s, line, keys: e.k === 'w' ? [] : [closeKey(e)] }; // keys: what to close to avoid this step
     if (e.k === 'l') Object.assign(s, { key: closeKey(e), wait: Math.max(0, l.sec - l.prev.sec - l.s - queue), eta: l.prev.sec, slow: l.prev.hi, h: l.h, margin: l.h ? l.h.last * 60 - dep - l.prev.hi : null });
     if (s.len < 1 && e.k !== 'l') { if (steps.length) steps.at(-1).sec += s.sec; continue; }
     const p = steps.at(-1);
@@ -170,19 +196,44 @@ export function route(g, from, to, opts) {
     const tiny = p && s.k !== 'l' && p.k !== 'l' && (s.len < 60 || p.len < 60);
     if (same || tiny) {
       const main = s.len > p.len ? s : p;
-      Object.assign(p, { k: main.k, n: main.n, d: same ? Math.max(p.d ?? 0, s.d ?? 0) : main.d, len: p.len + s.len, dz: p.dz + s.dz, sec: p.sec + s.sec, line: p.line.concat(s.line) });
+      Object.assign(p, { keys: same ? [...new Set([...p.keys, ...s.keys])] : main.keys, k: main.k, n: main.n, d: same ? Math.max(p.d ?? 0, s.d ?? 0) : main.d, len: p.len + s.len, dz: p.dz + s.dz, sec: p.sec + s.sec, line: p.line.concat(s.line) });
     } else steps.push(s);
   }
   const rides = steps.filter(s => s.k === 'l'), timed = rides.filter(s => s.margin != null), pistes = steps.filter(s => s.k === 'p');
-  const foot = (s, w, line) => s?.k === 'w' ? Object.assign(s, { len: s.len + w, sec: s.sec + w, line }) : null;
-  if (walkIn && !foot(steps[0], walkIn, [from.at, ...(steps[0]?.line ?? [])])) steps.unshift(onFoot(walkIn, [from.at, from.pt]));
-  if (walkOut && !foot(steps.at(-1), walkOut, [...(steps.at(-1)?.line ?? []), to.at])) steps.push(onFoot(walkOut, [to.pt, to.at]));
+  const foot = (s, m, sec, line) => s?.k === 'w' ? Object.assign(s, { len: s.len + m, sec: s.sec + sec, line }) : null;
+  if (tIn && !foot(steps[0], off(from), tIn, [from.at, ...(steps[0]?.line ?? [])])) steps.unshift(onFoot(off(from), tIn, [from.at, from.pt]));
+  if (tOut && !foot(steps.at(-1), off(to), tOut, [...(steps.at(-1)?.line ?? []), to.at])) steps.push(onFoot(off(to), tOut, [to.pt, to.at]));
   return {
-    steps, dep, lifts: rides.length, sec: end.sec + walkOut, lo: end.lo + walkOut, hi: end.hi + walkOut * SLOW.w,
+    steps, dep, edges: [...new Set(legs.map(l => l.e.i))], lifts: rides.length, sec: end.sec + tOut, lo: end.lo + tOut, hi: end.hi + tOut * SLOW.w,
     wait: rides.reduce((a, s) => a + s.wait, 0),
     km: pistes.reduce((a, s) => a + s.len, 0) / 1000,
     maxD: Math.max(-1, ...legs.filter(l => l.e.k === 'p').map(l => l.e.d ?? 0)),
     tight: timed.length ? timed.reduce((a, s) => s.margin < a.margin ? s : a) : null, // the lift with the least time to spare
     missed: timed.find(s => s.margin < 0) ?? null,
   };
+}
+
+/* ---------- a route as a short piece of text ---------- */
+const b36 = x => Math.round(x).toString(36), num = s => parseInt(s, 36);
+const b64 = s => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64 = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
+/** version ~ from ~ to ~ edges. A place: edge, node, position on the edge, lng, lat, metres climbed off piste, kind, name. */
+export function encode(g, from, to, edges = []) {
+  const place = p => { const c = p.at ?? p.pt; return [b36(p.e), p.node == null ? '' : b36(p.node), b36(p.t * 1e4), b36(c[0] * 1e5), b36(c[1] * 1e5), b36(p.up ?? 0), (p.gps ? 'g' : p.hub ? 'h' : p.key ? 'k' : 'f') + (p.off > 15 ? 'o' : ''), b64(p.gps ? '' : p.name)].join('.'); };
+  return [g.v, place(from), place(to), edges.map(b36).join('.')].join('~');
+}
+/** Back to { from, to, only }. After a map update edge numbers mean nothing: then only the two ends survive, and stale is set. */
+export function decode(g, text) {
+  try {
+    const [v, a, b, path] = text.split('~'), stale = v !== g.v;
+    const place = s => {
+      const [e, n, t, x, y, up, kind, name] = s.split('.'), at = [num(x) / 1e5, num(y) / 1e5], o = { name: unb64(name), gps: kind[0] === 'g', hub: kind[0] === 'h', off: 0 };
+      if (stale) { const q = snap(g, at, { max: 600 }); return q && { ...o, ...q, ...(q.dist > 15 ? { at, off: q.dist } : {}) }; }
+      const E = g.edges[num(e)], node = n === '' ? null : num(n), T = num(t) / 1e4, pt = node == null ? cut(E.g, 0, T).at(-1) : g.nodes[node].slice(0, 2);
+      return { ...o, e: E.i, node, t: T, pt, z: Math.round(E.z[0] + (E.z[1] - E.z[0]) * T), key: kind[0] === 'k' ? closeKey(E) : null, ...(kind[1] === 'o' ? { at, off: dist(at, pt), up: num(up) } : {}) };
+    };
+    const from = place(a), to = place(b), only = stale || !path ? null : new Set(path.split('.').map(num));
+    if (!from || !to || [...only ?? []].some(i => !g.edges[i])) return null;
+    return { from, to, only, stale };
+  } catch { return null; }
 }
