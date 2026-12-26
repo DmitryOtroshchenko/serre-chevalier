@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Serre Chevalier</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Serre Che">
+<meta name="theme-color" content="#f3f6f8">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map"></div>
+<div id="tools">
+  <button id="b3d" aria-label="Объёмный вид" aria-pressed="false">3D</button>
+  <button id="bgps" aria-label="Моё положение"><svg viewBox="0 0 24 24"><path d="M20.5 3.5 3 10.6l7.4 3 3 7.4z"/></svg></button>
+  <button id="bspeed" aria-label="Замер скорости">км/ч</button>
+</div>
+<div id="toast" role="status" hidden></div>
+<section id="sheet"></section>
+<div id="ride" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
