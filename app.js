@@ -1,6 +1,8 @@
 import * as ml from './vendor/maplibre-gl.mjs';
 import { prepare, snap, routeAround, encode, decode, closeKey, norm, dist, hours, period, averages, FACTOR, STEEP } from './route.js';
 import { recorder, stats, byLift, calibrate } from './speed.js';
+import { follower } from './follow.js';
+import { db } from './db.js';
 
 const $ = s => document.querySelector(s), sheet = $('#sheet');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -11,11 +13,11 @@ const store = { get(k, d) { try { return JSON.parse(localStorage[k]) ?? d; } cat
 const day = (d = new Date()) => d.toLocaleDateString('sv');
 const hm = m => `${m / 60 | 0}:${String(Math.floor(m % 60)).padStart(2, 0)}`, TIGHT = 15 * 60; // seconds to spare that deserve a warning
 
-const opt = { maxD: 2, blue: 60, queue: 180, hideSmall: true, sat: false, ...store.get('opt', {}) };
+const opt = { maxD: 2, blue: 60, queue: 180, hideSmall: true, sat: false, voice: true, fold: true, ...store.get('opt', {}) };
 const closed = new Map(store.get('ko', [])); // closeKey -> { n name, t since }
 let fresh = false; // a newer version has been saved and takes over once nothing is open
 let fixed = null, shared = false; // edges of a route opened from a link: followed as sent until something is changed
-let from = null, to = null, sel = null, picking = null, me = null, watch = null, plan = null, offline = 'wait';
+let from = null, to = null, sel = null, picking = null, me = null, watch = null, plan = null, guide = null, offline = 'wait';
 
 const [g, ctx, pois] = await Promise.all(['data/graph.json', 'data/ctx.json', 'data/pois.json'].map(get));
 prepare(g);
@@ -64,7 +66,7 @@ const map = new ml.Map({
       relief: { type: 'raster-dem', tiles: [new URL('dem/', location.href).href + '{z}/{x}/{y}.png'], encoding: 'terrarium', tileSize: 256, minzoom: 10, maxzoom: 12, bounds: [6.36, 44.78, 6.74, 45.08] },
       ctx: { type: 'geojson', data: ctx }, pois: { type: 'geojson', data: pois },
       net: { type: 'geojson', data: netFC() }, labels: { type: 'geojson', data: labelFC }, stations: { type: 'geojson', data: stationFC() }, hubs: { type: 'geojson', data: FC(hubs.map((h, i) => F(point(h.pt), { n: h.name, i }))) },
-      route: { type: 'geojson', data: FC([]) }, pins: { type: 'geojson', data: FC([]) }, me: { type: 'geojson', data: FC([]) },
+      route: { type: 'geojson', data: FC([]) }, pins: { type: 'geojson', data: FC([]) }, mates: { type: 'geojson', data: FC([]) }, me: { type: 'geojson', data: FC([]) },
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': '#f7f9fa' } },
@@ -92,6 +94,8 @@ const map = new ml.Map({
       { id: 'lname', type: 'symbol', source: 'net', minzoom: 11.8, filter: ['step', ['zoom'], ['all', is('k', 'l'), ['!=', ['get', 'n'], ''], ['>', ['get', 'len'], 600]], 14.5, ['all', is('k', 'l'), ['!=', ['get', 'n'], '']]], layout: { 'symbol-placement': 'line-center', 'text-field': ['get', 'n'], 'text-font': FONT, 'text-size': z(12, 11, 16, 16), 'text-offset': [0, -.9] }, paint: { 'text-color': '#15222e', 'text-halo-color': '#fff', 'text-halo-width': 2.2 } },
       { id: 'hub', type: 'symbol', source: 'hubs', layout: { 'text-field': ['get', 'n'], 'text-font': FONT, 'text-size': z(10, 13, 14, 16), 'text-anchor': 'bottom', 'text-offset': [0, -1.2], 'icon-image': 'hub', 'icon-text-fit': 'both', 'icon-allow-overlap': true, 'text-allow-overlap': true }, paint: { 'text-color': '#fff' } },
       { id: 'pin', type: 'circle', source: 'pins', paint: { 'circle-radius': 9, 'circle-color': ['match', ['get', 'c'], 'from', '#fff', '#ffb700'], 'circle-stroke-color': '#15222e', 'circle-stroke-width': 4 } },
+      { id: 'mate', type: 'circle', source: 'mates', paint: { 'circle-radius': 9, 'circle-color': '#8e3bd1', 'circle-opacity': ['case', ['get', 'old'], .55, 1], 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } },
+      { id: 'mname', type: 'symbol', source: 'mates', layout: { 'text-field': ['get', 'n'], 'text-font': FONT, 'text-size': 14, 'text-anchor': 'bottom', 'text-offset': [0, -.9], 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'text-color': '#6a1fa8', 'text-halo-color': '#fff', 'text-halo-width': 2.4 } },
       { id: 'acc', type: 'circle', source: 'me', paint: { 'circle-radius': 17, 'circle-color': '#0a7cff', 'circle-opacity': .2 } },
       { id: 'me', type: 'circle', source: 'me', paint: { 'circle-radius': 8, 'circle-color': '#0a7cff', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } },
     ],
@@ -122,7 +126,9 @@ map.on('click', ev => {
   const { x, y } = ev.point, box = r => [[x - r, y - r], [x + r, y + r]], c = [ev.lngLat.lng, ev.lngLat.lat];
   const hub = map.queryRenderedFeatures(ev.point, { layers: ['hub'].filter(l => map.getLayer(l)) })[0];
   const f = map.queryRenderedFeatures(box(14), { layers: ['food', 'fname'].filter(l => map.getLayer(l)) })[0];
-  let l = [], p = hub ? { ...hubs[hub.properties.i] } : f && foodPlace(pois.features.find(q => q.properties.n === f.properties.n && dist(q.geometry.coordinates, f.geometry.coordinates) < 60) ?? f);
+  const pal = map.queryRenderedFeatures(box(14), { layers: ['mate', 'mname'].filter(l => map.getLayer(l)) })[0], mate = pal && friends().find(m => m.id === pal.properties.id), far = mate && !matePlace(mate);
+  if (far) return toast(`${mate.n}, ${ago(mate.t)}. Далеко от трасс`);
+  let l = [], p = mate ? matePlace(mate) : hub ? { ...hubs[hub.properties.i] } : f && foodPlace(pois.features.find(q => q.properties.n === f.properties.n && dist(q.geometry.coordinates, f.geometry.coordinates) < 60) ?? f);
   if (!p || p.hub) { // a valley plate covers what lies under it: offer that too
     const near = map.queryRenderedFeatures(box(18), { layers: ['piste', 'lift'] }).map(q => edgePlace(g.edges[q.properties.i], c));
     const lineDist = q => { const e = g.edges[q.e]; return e.k === 'l' ? Math.min(...segs(e.g, c)) : q.dist; };
@@ -158,25 +164,27 @@ let gpsWait = null;
 function locate(cb) {
   if (me && Date.now() - me.ts < 60000) return cb?.(me);
   if (!navigator.geolocation) { toast('Геолокация недоступна'); return cb?.(null); }
-  gpsWait = cb ?? null;
+  gpsWait = cb ?? null; lookOut();
+}
+function lookOut() {
   if (watch != null) navigator.geolocation.clearWatch(watch);
   watch = navigator.geolocation.watchPosition(p => {
-    me = { c: [p.coords.longitude, p.coords.latitude], acc: p.coords.accuracy, ts: Date.now() };
-    draw('me', FC([F(point(me.c), {})]));
-    const f = gpsWait; gpsWait = null; f?.(me);
+    seen(p.coords); const f = gpsWait; gpsWait = null; f?.(me);
   }, e => {
     const f = gpsWait; gpsWait = null;
     if (f) { toast(e.code === 1 ? 'Нет доступа к геолокации: разреши его в настройках iPhone' : 'GPS пока не поймал спутники'); f(null); }
   }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
 }
+const seen = k => { me = { c: [k.longitude, k.latitude], acc: k.accuracy, ts: Date.now() }; draw('me', FC([F(point(me.c), {})])); report(); };
 const mePlace = () => {
   const s = me && snap(g, me.c, { max: 500 });
   return s && { ...s, off: s.dist, at: me.c, name: 'Моё место', mark: 'mme', gps: true };
 };
+const onMap = ([x, y], [[w, s], [e, n]] = BOX) => x > w && x < e && y > s && y < n;
 $('#bgps').onclick = () => locate(m => {
   if (!m) return;
-  const [[w, s], [e, n]] = BOX;
-  if (m.c[0] < w || m.c[0] > e || m.c[1] < s || m.c[1] > n) return toast('Ты сейчас за пределами карты');
+  if (!onMap(m.c)) return toast('Ты сейчас за пределами карты');
+  if (guide) { guide.follow = true; drawGuide(); return chase(); }
   map.easeTo({ center: m.c, zoom: Math.max(14, map.getZoom()) });
 });
 $('#b3d').onclick = ev => {
@@ -200,6 +208,39 @@ if (opt.sat) ready.then(photo);
 // In 2D the stock threshold stays: there a pinch should not knock north off the top.
 const twist = map.touchZoomRotate._touchRotate, stock = twist._isBelowThreshold;
 twist._isBelowThreshold = function (v) { return map.getTerrain() ? Math.abs(v.angleWith(this._startVector)) * 180 / Math.PI < 5 : stock.call(this, v); };
+
+/* ---------- friends ---------- */
+// Mutual and off by default: who shows up on the map sees the others. iOS gives GPS only while the app is on screen,
+// so a point tells where someone last looked at the map, and is worth nothing without its age
+const mate = { on: false, n: '', id: Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, 0)).join(''), ...store.get('mate', {}) };
+let net = null, sent = 0;
+function connect() {
+  net ??= db(['localhost', '127.0.0.1'].includes(location.hostname) ? 'test' : 'main', drawMates); net.on = mate.on;
+  if (mate.on) { net.sync(); if (watch == null && !ride && !guide && navigator.geolocation) lookOut(); }
+}
+function report() { // every request counts against a daily limit shared by all
+  if (!mate.on || !net || !onMap(me.c) || me.acc > 200 || Date.now() - sent < 60e3) return;
+  sent = Date.now(); net.set({ loc: { [mate.id]: { n: mate.n, c: me.c.map(x => +x.toFixed(5)), t: me.ts } } });
+}
+/** Others seen today. Anybody can write to the document, so nothing in it is taken on trust. */
+function friends() {
+  const l = net?.data?.loc, now = Date.now(); if (!mate.on || !l || typeof l !== 'object') return [];
+  return Object.entries(l).filter(([id, v]) => id !== mate.id && typeof v?.n === 'string' && v.n.trim() && Array.isArray(v.c) && v.c.length === 2 && v.c.every(Number.isFinite) && onMap(v.c) && Number.isFinite(v.t) && day(new Date(v.t)) === day())
+    .map(([id, v]) => ({ id, n: v.n.trim().slice(0, 20), c: v.c, t: Math.min(now, v.t) })).sort((a, b) => b.t - a.t).slice(0, 20);
+}
+const ago = t => { const m = Math.floor((Date.now() - t) / 60e3); return m < 2 ? 'только что' : m < 60 ? `${m} мин назад` : `${m / 60 | 0} ч${m % 60 ? ` ${m % 60} мин` : ''} назад`; };
+const matePlace = m => { const s = snap(g, m.c, { max: 500 }); return s && { ...s, off: s.dist, at: m.c, name: m.n, mark: 'mm', sub: `${ago(m.t)}, ${s.z} м` }; };
+const mateRows = () => friends().map(m => `<button class="link" data-mate="${esc(m.id)}">${esc(m.n)}, ${ago(m.t)}</button>`).join('') || `<span class="dim">${net?.live ? 'Пока никого' : 'Нет связи, покажу, когда появится'}</span>`;
+function drawMates() {
+  draw('mates', FC(friends().map(m => F(point(m.c), { id: m.id, n: `${m.n}\n${ago(m.t)}`, old: Date.now() - m.t > 30 * 60e3 }))));
+  const el = $('#mates'); if (el) { el.innerHTML = mateRows(); onMates(); }
+}
+const onMates = () => on('[data-mate]', b => {
+  const m = friends().find(x => x.id === b.dataset.mate), p = m && matePlace(m); if (!m) return;
+  if (p && !(from && to)) return choose(p, true);
+  if (guide) guide.follow = false; back(); map.easeTo({ center: m.c, zoom: Math.max(14, map.getZoom()) }); // a chosen route stays
+});
+setInterval(() => { if (mate.on && !document.hidden) drawMates(); }, 30e3); // the age grows by itself
 
 /* ---------- routing ---------- */
 function goTo(p) {
@@ -234,9 +275,12 @@ function go(fit = true) {
   plan = compute();
   store.set('last', { d: day(), r: encode(g, from, to, fixed ? [...fixed] : []), s: shared && !!fixed });
   draw('route', FC((plan?.steps ?? []).map(s => F(line(s.line), { k: s.k }))));
+  if (guide) { if (!plan) stopGuide(); else if (way(plan) !== guide.way) { guide.f = follower(plan.steps); guide.way = way(plan); if (me) onGuide({}); } }
   render();
-  if (plan && fit) fitTo(plan.steps.flatMap(s => s.line));
+  if (plan && fit && !guide) fitTo(plan.steps.flatMap(s => s.line));
 }
+const way = r => r.steps.flatMap(s => s.keys).join();
+const again = () => guide ? here(() => go(false)) : go(false); // under way the old start means nothing
 function fitTo(c, cam = { bearing: map.getBearing(), pitch: map.getPitch() }) {
   if (!c.length) return;
   const b = new ml.LngLatBounds(); c.forEach(p => b.extend(p));
@@ -244,7 +288,7 @@ function fitTo(c, cam = { bearing: map.getBearing(), pitch: map.getPitch() }) {
   if (cam.pitch) map.once('idle', () => { if (!touched) fit3d(c); });
 }
 // fitBounds knows nothing of perspective and mountains: measure where the line really lands and correct the camera
-let touched = false; map.on('movestart', e => { touched = !!e.originalEvent; });
+let touched = false; map.on('movestart', e => { touched = !!e.originalEvent; if (touched && guide?.follow) { guide.follow = false; drawGuide(); } });
 function fit3d(c) {
   const get = () => ({ center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() }), start = get();
   const box = { l: 40, r: innerWidth - 80, t: 90, b: Math.max(200, innerHeight - sheet.offsetHeight - 30) };
@@ -257,6 +301,7 @@ function fit3d(c) {
   const end = get(); map.jumpTo(start); map.easeTo({ ...end, duration: 500 });
 }
 function clear() {
+  stopGuide();
   store.set('last', null); if (location.hash) history.replaceState(null, '', location.pathname);
   tomorrow = shared = false; from = to = sel = plan = picking = fixed = null; draw('route', FC([])); render(); }
 /* out of order: stays on the list until removed by hand */
@@ -265,7 +310,7 @@ function setKo(keys, name) {
   store.set('ko', [...closed]); draw('net', netFC());
 }
 function here(then) { // fresh position as the new start
-  me = null; locate(m => { const p = m && mePlace(); if (p) { from = p; fixed = null; } else if (m) toast('Ты не на склоне'); then(!!p); });
+  if (!guide) me = null; locate(m => { const p = m && mePlace(); if (p) { from = p; fixed = null; } else if (m) toast('Ты не на склоне'); then(!!p); });
 }
 /** One entry per press: an unnamed piste may consist of several pieces. Lifts and pistes share names, so say which. */
 function koList() {
@@ -278,12 +323,12 @@ function koList() {
   return [...m.values()];
 }
 function koInRoute(keys, s, off = true) { // s: a step of the route or an edge
-  const own = s.k === 'l' ? liftName(s) : s.n || 'без названия', path = () => plan?.steps.flatMap(x => x.keys).join(), was = path();
+  const own = s.k === 'l' ? liftName(s) : s.n || 'без названия', was = plan && way(plan);
   if (plan?.steps.some(x => x.keys.some(k => keys.includes(k)))) fixed = null;
-  setKo(keys, off ? own : null); go(false);
-  const same = plan && path() === was;
+  setKo(keys, off ? own : null); if (guide && !fixed) { const p = mePlace(); if (p) from = p; } go(false);
+  const same = plan && was?.endsWith(way(plan));
   toast(`${s.k === 'l' ? own : `Трасса ${own}`}: ${off ? 'КО' : s.k === 'l' ? 'снова работает' : 'снова открыта'}${!plan ? '' : same ? '. Маршрут не изменился' : '. Маршрут перестроен'}`);
-  if (from.gps && !same) here(ok => ok && from && to && go(false)); // by now you may be far from where the route began
+  if (from.gps && !same && !guide) here(ok => ok && from && to && go(false)); // by now you may be far from where the route began
 }
 
 /* sharing: the link carries the whole route, there is no server */
@@ -340,8 +385,8 @@ const koLink = () => closed.size ? `<button class="link" id="ko">Не работ
 function routePanel() {
   const lv = `<div class="levels" role="group" aria-label="Максимальная сложность">${LEVEL.map((l, i) => `<button data-d="${i}" aria-pressed="${opt.maxD === i}"><i class="mark m${i}"></i>${l}</button>`).join('')}</div>`;
   const icon = (id, name, d) => `<button class="act" id="${id}" aria-label="${name}"><svg viewBox="0 0 24 24"><path d="${d}"/></svg></button>`;
-  const ends = `<div class="row"><div class="ends dim">${esc(from.name)} → ${esc(to.name)}</div>${plan ? icon('share', 'Поделиться маршрутом', 'M12 15V3M8 6.5 12 2.7l4 3.8M6.5 10H5v11h14V10h-1.5') : ''}${icon('set', 'Настройки', 'M4 7h9M19 7h1M4 17h1M11 17h9M16 4.2v5.6M8 14.2v5.6')}</div>`, top = h => `<div class="row"><div class="grow">${h}</div><button class="btn" id="drop">Сбросить</button></div>`;
-  const tail = `${from.gps ? '<button class="btn wide" id="re" style="margin-top:12px">Пересчитать отсюда</button>' : ''}<div class="row" style="margin-top:8px"><button class="btn grow" id="chg">Другой старт</button><button class="btn grow" id="dst">Другой финиш</button></div>${koLink()}`;
+  const ends = `<div class="ends dim">${esc(from.name)} → ${esc(to.name)}</div>`, drop = '<button class="btn" id="drop">Сбросить</button>', gear = icon('set', 'Настройки', 'M4 7h9M19 7h1M4 17h1M11 17h9M16 4.2v5.6M8 14.2v5.6');
+  const tail = `${from.gps || guide ? '<button class="btn wide" id="re" style="margin-top:12px">Пересчитать отсюда</button>' : ''}<div class="row" style="margin-top:8px"><button class="btn grow" id="chg">Другой старт</button><button class="btn grow" id="dst">Другой финиш</button></div>${koLink()}`;
   const s = service(), clock = x => hm(Math.floor(((plan?.dep ?? s.dep) + x) / 60)), sign = v => (v > 0 ? '+' : '−') + Math.abs(Math.round(v)) + ' м';
   if (!plan) {
     const alt = [0, 1, 2, 3].find(d => d > opt.maxD && compute(d)), ko = closed.size && compute(opt.maxD, { closed: new Set() }), m = s.dep != null && compute(opt.maxD, { late: true })?.missed;
@@ -350,7 +395,7 @@ function routePanel() {
       alt != null && `Проехать можно, если разрешить ${LEVEL[alt].toLowerCase()} трассы.`,
       ko && 'Мешает то, что отмечено нерабочим.',
       !m && !ko && alt == null && 'Эти точки не связаны между собой.'].filter(Boolean);
-    panel(top('<h2>Маршрута нет</h2>') + ends + lv + `<div class="warn">${why.join('<br>')}</div>`
+    panel(`<h2>Маршрута нет</h2>${ends}<div class="row" style="margin-top:8px"><button class="btn grow" id="drop">Сбросить</button>${gear}</div>` + lv + `<div class="warn">${why.join('<br>')}</div>`
       + (alt != null ? `<button class="btn main wide" data-d="${alt}">Разрешить ${LEVEL[alt].toLowerCase()}</button>` : '')
       + (m ? '<button class="btn wide" id="tmr" style="margin-top:8px">Посчитать на завтра</button>' : '') + tail);
   } else {
@@ -359,23 +404,37 @@ function routePanel() {
       const h = x.k === 'l' ? x.h ?? hours(g.edges.find(e => closeKey(e) === x.key), s.per, x.down ? -1 : 1) : null;
       const sub = x.k === 'l' ? `${mins(x.sec)}, ${sign(x.dz)}${x.wait > 30 ? `, откроется в ${hm(h.first)}` : ''}` : x.k === 'w' ? mins(x.sec) : `${mins(x.sec)}, ${metres(x.len)}, ${sign(x.dz)}`;
       const when = x.k !== 'l' ? '' : `<br><span class="when${x.margin != null && x.margin < TIGHT ? ' tight' : ''}">${r.dep == null ? '' : `там ≈${clock(x.eta)}, `}${h ? `закрывается ${hm(h.last)}` : 'часы неизвестны'}</span>`;
-      return `<div class="item step"><button class="hit" data-i="${i}"><i class="mark ${x.k === 'l' ? 'ml' : x.k === 'w' ? 'mw' : 'm' + (x.d ?? 1)}"></i><span class="grow">${t}<br><span class="dim">${sub}</span>${when}</span></button>${x.keys.length ? `<button class="btn ko" data-ko="${i}" aria-label="${x.k === 'l' ? esc(liftName(x)) + ' не работает' : 'Трасса ' + esc(x.n || 'без названия') + ' закрыта'}, перестроить">КО</button>` : ''}</div>`;
+      return `<div class="item step" data-n="${i}"><button class="hit" data-i="${i}"><i class="mark ${x.k === 'l' ? 'ml' : x.k === 'w' ? 'mw' : 'm' + (x.d ?? 1)}"></i><span class="grow">${t}<br><span class="dim">${sub}</span>${when}</span></button>${x.keys.length ? `<button class="btn ko" data-ko="${i}" aria-label="${x.k === 'l' ? esc(liftName(x)) + ' не работает' : 'Трасса ' + esc(x.n || 'без названия') + ' закрыта'}, перестроить">КО</button>` : ''}</div>`;
     };
     // heading for the bottom of a lift usually means riding it
     const e = to.key && !to.t && g.edges[to.e].k === 'l' ? g.edges[to.e] : null, eh = e && r.dep != null && hours(e, s.per);
     const last = eh && { n: e.n, t: e.t, h: eh, slow: r.hi, margin: eh.last * 60 - r.dep - r.hi };
     const q = [r.tight, last].filter(x => x && x.margin < TIGHT).sort((x, y) => x.margin - y.margin)[0];
     const bad = fixed ? [...new Set(r.steps.filter(x => x.keys.some(k => closed.has(k))).map(x => x.k === 'l' ? liftName(x) : `трасса ${x.n || 'без названия'}`))] : [];
-    panel(top(`<div class="time">${range(r)}</div>`) + ends
+    // folded: two lines and the map; unfolded: everything. Under way the two lines are filled by drawGuide
+    const lost = guide?.f.state.lost, brief = bad.length ? `<div class="ends tight">По пути нерабочее: ${esc(bad.join(', '))}</div>` : q ? `<div class="ends tight">Мало запаса: ${esc(liftName(q))} до ${hm(q.h.last)}</div>` : ends;
+    const side = !opt.fold ? '' : lost ? '<button class="btn" id="re">Пересчитать</button>' : guide ? '<button class="btn" id="dark">Шаги</button>' : '<button class="btn main" id="lead">Вести</button>';
+    const head = `<div class="row head"><button class="lines" id="lines">${guide ? '' : `<div class="time">${range(r)}</div>${opt.fold ? brief : ends}`}</button>${side}<button id="fold" aria-expanded="${!opt.fold}" aria-label="${opt.fold ? 'Развернуть маршрут' : 'Свернуть маршрут'}"><svg viewBox="0 0 24 24"><path d="${opt.fold ? 'M3.5 16.5 12 8l8.5 8.5' : 'M3.5 8 12 16.5 20.5 8'}"/></svg></button></div>`;
+    if (opt.fold) panel(head); else panel(head
+      + `<div class="row bar">${guide ? '<button class="btn grow" id="halt">Закончить</button><button class="btn" id="dark">Шаги</button>' : `<button class="btn main grow" id="lead">Вести</button>${drop}`}${icon('share', 'Поделиться маршрутом', 'M12 15V3M8 6.5 12 2.7l4 3.8M6.5 10H5v11h14V10h-1.5')}${gear}</div>`
       + `<div class="scroll">${fixed && shared ? `<div class="dim">Маршрут по ссылке, время под твою скорость</div>` : ''}${bad.length ? `<div class="warn"><b>По пути нерабочее:</b> ${esc(bad.join(', '))}. Нажми «КО» у этого шага, чтобы объехать.</div>` : ''}${r.dep == null ? `<b>${s.per < 0 ? 'Сезон закрыт, часы работы не учтены' : `Расчёт на ${s.day.toLowerCase()}, без учёта закрытия`}</b>` : `<b>Прибытие ${clock(r.lo)}–${clock(r.hi)}</b>, выезд ${clock(0)}`}
       <div class="dim">${plural(r.lifts, 'подъёмник', 'подъёмника', 'подъёмников')}, спуски ${r.km.toFixed(1).replace('.', ',')} км${r.lifts && opt.queue ? `, очередь по ${opt.queue / 60} мин` : ''}</div>
       ${q ? `<div class="warn"><b>Мало запаса.</b> ${esc(liftName(q))} закрывается в ${hm(q.h.last)}, по медленной оценке будешь там в ${clock(q.slow)}.</div>` : ''}${lv}
       ${r.steps.map(step).join('')}${tail}</div>`);
     on('.hit', b => fitTo(r.steps[b.dataset.i].line)); on('[data-ko]', b => koInRoute(r.steps[b.dataset.ko].keys, r.steps[b.dataset.ko]));
+    on('#fold', fold); on('#lines', fold); on('#lead', startGuide); on('#halt', () => { stopGuide(); go(); }); on('#dark', () => { guide.dark = true; drawGuide(); });
+    if (guide) { drawGuide(); sheet.querySelector('.now')?.scrollIntoView({ block: 'center' }); }
   }
-  on('#drop', askDrop); on('#share', share); on('#set', settings); on('[data-d]', b => { fixed = null; opt.maxD = +b.dataset.d; store.set('opt', opt); go(false); }); on('#ko', koPanel);
+  on('#drop', askDrop); on('#share', share); on('#set', settings); on('[data-d]', b => { fixed = null; opt.maxD = +b.dataset.d; store.set('opt', opt); again(); }); on('#ko', koPanel);
   on('#tmr', () => { tomorrow = true; go(false); }); on('#re', () => here(ok => ok && go())); on('#chg', () => { picking = 'from'; render(); }); on('#dst', () => { picking = 'to'; render(); });
 }
+let foldAt = 0;
+function fold() { // the panel jumps under the finger: the second half of a double tap must not press what is there now
+  opt.fold = !opt.fold; store.set('opt', opt); foldAt = Date.now(); render();
+  if (guide) return me && chase();
+  if (plan && !touched) fitTo(plan.steps.flatMap(s => s.line));
+}
+sheet.addEventListener('click', e => { if (Date.now() - foldAt < 350) { e.stopPropagation(); e.preventDefault(); } }, true);
 function askDrop() { // the harmless button sits where a double tap is likelier to land
   panel(`<h2>Сбросить маршрут?</h2><div class="ends dim">${esc(from.name)} → ${esc(to.name)}</div><div class="row"><button class="btn grow" id="yes">Сбросить</button><button class="btn main grow" id="no">Оставить</button></div>`);
   on('#yes', clear); on('#no', render);
@@ -386,7 +445,7 @@ function koPanel() {
     <p class="dim" style="padding:14px 0">${closed.size ? 'Маршруты обходят всё из этого списка, пока не уберёшь.' : 'Список пуст. Отметить можно кнопкой «КО» в маршруте или после тапа по трассе либо подъёмнику на карте.'}</p></div>`, true);
   on('.x', back); on('[data-ok]', b => { setKo(koList()[b.dataset.ok].keys); koPanel(); });
 }
-const back = () => from && to ? go(false) : render();
+const back = () => from && to && !guide ? go(false) : render();
 
 /* ---------- search ---------- */
 const index = [
@@ -415,11 +474,17 @@ function settings() {
       <div class="row" style="margin-top:8px"><button class="btn" data-sp="-1" aria-label="Медленнее">−</button><input type="range" id="sp" class="grow" min="10" max="100" step="1" value="${opt.blue}" aria-label="Скорость на синих, км/ч"><button class="btn" data-sp="1" aria-label="Быстрее">+</button></div>
       <div class="dim" id="spd" style="margin-top:8px"></div><button class="link" id="runs">Замеры за сегодня</button></div>
     <div class="set">Очередь на подъёмник${seg('queue', [[0, 'Нет'], [180, '3 мин'], [360, '6 мин'], [600, '10 мин']])}</div>
+    <div class="set">Друзья на карте${mate.on ? `<div id="mates">${mateRows()}</div><div class="dim">Друзья видят тебя как «${esc(mate.n)}». Точка обновляется, пока карта открыта на экране.</div><button class="link" id="nomate">Убрать меня с карты</button>`
+    : `<form id="mateon" class="row" style="margin:8px 0"><input type="text" name="n" class="grow" maxlength="20" placeholder="Твоё имя" aria-label="Твоё имя" autocomplete="off" value="${esc(mate.n)}"><button class="btn main">Включить</button></form><div class="dim">Вы видите друг друга: кто где последний раз открывал карту. Имя и место лежат на открытом сервере, прочитать их может кто угодно.</div>`}</div>
+    <div class="set"><button class="sw" id="voice" role="switch" aria-checked="${opt.voice}"><span class="grow">Говорить, что дальше</span><i></i></button><div class="dim">Когда ведёт по маршруту. Включи, чтобы услышать пример.</div></div>
     <div class="set"><button class="sw" id="small" role="switch" aria-checked="${opt.hideSmall}"><span class="grow">Скрыть мелкие подъёмники</span><i></i></button><div class="dim">Детские ленты, верёвки и бугели короче 350 м. Маршрут всё равно может пройти через них.</div></div>
     <div class="set">Не работает<br>${koLink() || '<span class="dim">Список пуст. Отметить можно кнопкой «КО» в маршруте или в карточке.</span>'}</div>
     <div class="set">Офлайн<div class="dim" id="off"></div>${home ? '' : '<div class="dim" style="margin-top:6px">На iPhone: «Поделиться» → «На экран „Домой“», потом один раз открой с иконки при интернете и дождись «Карта сохранена».</div>'}</div>
     <p class="dim" style="padding:14px 0">Трассы и подъёмники: OpenStreetMap, ${g.date.split('-').reverse().join('.')}. Высоты: IGN. Часы: расписание курорта на зиму 2026–27. Приложение не знает, что сломалось или закрыто из-за погоды: сверяйся с табло.</p></div>`, true);
   on('.x', back); offText(); on('#ko', koPanel);
+  onMates(); on('#nomate', () => { mate.on = false; store.set('mate', mate); net.set({ loc: { [mate.id]: null } }); net.on = false; drawMates(); settings(); });
+  const mf = $('#mateon'); if (mf) mf.onsubmit = e => { e.preventDefault(); const n = mf.n.value.trim(); if (!n) return mf.n.focus(); Object.assign(mate, { n, on: true }); store.set('mate', mate); sent = 0; connect(); if (me && Date.now() - me.ts < 60e3) report(); settings(); };
+  on('#voice', () => { opt.voice = !opt.voice; store.set('opt', opt); hush(); if (opt.voice) say('Через 100 метров красная', 'Yret'); settings(); });
   on('#small', () => { opt.hideSmall = !opt.hideSmall; store.set('opt', opt); draw('net', netFC()); draw('stations', stationFC()); settings(); });
   on('[data-k]', b => { opt[b.dataset.k] = +b.dataset.v; store.set('opt', opt); settings(); });
   const sp = $('#sp'), show = () => {
@@ -429,6 +494,62 @@ function settings() {
   };
   sp.oninput = show; show(); on('[data-sp]', b => { sp.value = +sp.value + +b.dataset.sp; show(); }); on('#runs', runsPanel);
 }
+
+/* ---------- guidance ---------- */
+// French names go to a French voice: a Russian one spells them out
+const queue = new Set(); // Safari drops a phrase that waits its turn unless something still refers to it
+function say(...parts) {
+  if (!opt.voice || !window.speechSynthesis) return;
+  const ru = t => /[а-яё]/i.test(t), l = [];
+  for (const t of parts.filter(Boolean)) l.length && ru(t) && ru(l.at(-1)) ? l.push(`${l.pop()} ${t}`) : l.push(t); // one breath per language
+  for (const t of l) {
+    const u = Object.assign(new SpeechSynthesisUtterance(t), { lang: ru(t) ? 'ru-RU' : 'fr-FR' });
+    queue.add(u); u.onend = u.onerror = () => queue.delete(u); speechSynthesis.speak(u);
+  }
+}
+const hush = () => { window.speechSynthesis?.cancel(); queue.clear(); };
+const aloud = s => s.k === 'l' ? [TYPE[s.type].toLowerCase(), s.n] : s.k === 'w' ? [`пешком ${Math.max(10, Math.round(s.len / 10) * 10)} метров`] : [ONE[s.d ?? 1].toLowerCase() + (s.n ? '' : ' без названия'), s.n];
+const title = s => s.k === 'l' ? `${TYPE[s.type]} ${s.n ?? ''}` : s.k === 'w' ? 'Пешком' : s.n || `${ONE[s.d ?? 1]} без названия`;
+const dot = s => `<i class="mark ${s.k === 'l' ? 'ml' : s.k === 'w' ? 'mw' : 'm' + (s.d ?? 1)}"></i>`;
+function startGuide() {
+  if (!navigator.geolocation) return toast('Геолокация недоступна');
+  if (watch != null && !gpsWait) { navigator.geolocation.clearWatch(watch); watch = null; }
+  guide = { f: follower(plan.steps), way: way(plan), follow: true, dark: false, awake: null, err: '', watch: null, fix: onGuide, draw: drawGuide };
+  opt.fold = true; hush(); say('Веду до', to.name); keepAwake(guide); watchGps(guide); render();
+}
+function stopGuide() {
+  if (!guide) return; letGo(guide); guide = null; hush(); $('#steps').hidden = true; $('#bgps').setAttribute('aria-pressed', false);
+}
+function onGuide(k) {
+  const was = guide.f.state, s = guide.f.feed({ t: me.ts, c: me.c, acc: me.acc, v: k.speed ?? null }), l = plan.steps;
+  if (!was.found && s.found && !s.done) say('Сейчас', ...aloud(l[s.n]));
+  for (const e of s.news) {
+    if (e.is === 'next') say(!e.left ? 'Сейчас' : l[s.n].k === 'l' ? l[s.n].down ? 'Внизу' : 'Наверху' : e.left < 75 ? 'Дальше' : `Через ${Math.round(e.left / 50) * 50} метров`, ...aloud(l[e.n]), ...(e.then ? ['потом', ...aloud(l[e.then])] : []));
+    if (e.is === 'lost') say(s.found ? 'Ты сошёл с маршрута' : 'Ты не на маршруте');
+    if (e.is === 'done') { stopGuide(); say('Приехали'); toast(`Приехали: ${to.name}`, 8000); return render(); }
+  }
+  if (was.lost !== s.lost && $('#lines')) render();
+  chase();
+}
+function chase() { if (guide.follow && !guide.dark && onMap(me.c)) map.easeTo({ center: me.c, zoom: Math.max(14, map.getZoom()), offset: [0, -sheet.offsetHeight / 2], duration: 900 }); }
+/** The two lines of the folded panel, marks in the unfolded list, and the dark screen for the pocket. */
+function drawGuide() {
+  if (!guide || !plan) return;
+  const s = guide.f.state, l = plan.steps, a = l[s.n], b = l[s.n + 1], left = a.k === 'l' ? mins(s.left / a.len * a.sec) : metres(s.left), el = $('#lines');
+  const state = guide.err || (s.lost ? s.found ? 'Ты сошёл с маршрута' : 'Ты не на маршруте' : !s.found ? 'Ищу тебя на маршруте' : '');
+  if (el) el.innerHTML = state ? `<div class="${s.lost ? 'tight' : ''}"><b>${state}</b></div>` : `<div class="cur">${dot(a)}<b>${esc(title(a))}</b><span>${left}</span></div><div class="cur dim">${b ? `Дальше: ${dot(b)}<span class="nm">${esc(title(b))}</span>` : `Дальше финиш: ${esc(to.name)}`}</div>`;
+  sheet.querySelectorAll('.step').forEach(x => { x.classList.toggle('now', s.found && +x.dataset.n === s.n); x.classList.toggle('past', s.found && +x.dataset.n < s.n); });
+  $('#bgps').setAttribute('aria-pressed', guide.follow);
+  const box = $('#steps'), was = box.hidden; box.hidden = !guide.dark; if (box.hidden) { if (!was) chase(); return; }
+  const rest = l.slice(s.n + 1).filter(x => x.k === 'l').length * opt.queue, end = new Date(Date.now() + (s.sec + rest) * 1000), p = l[s.n - 1];
+  const more = x => x.k === 'l' ? `${mins(x.sec)}, ${x.h ? `закрывается ${hm(x.h.last)}` : `+${Math.round(x.dz)} м`}` : `${metres(x.len)}, −${Math.abs(Math.round(x.dz))} м`;
+  box.querySelector('.st').textContent = `Шаг ${s.n + 1} из ${l.length}, финиш ≈${hm(end.getHours() * 60 + end.getMinutes())}`;
+  box.querySelector('.three').innerHTML = `<div class="was">${p ? `${dot(p)}<span>${esc(title(p))}</span>` : ''}</div>
+    <div class="is"><span>${esc(title(a))}</span><small>${dot(a)}${state && !s.lost ? '' : `ещё ${left}`}</small></div>
+    <div class="next"><small>Дальше</small><span>${b ? dot(b) + esc(title(b)) : `Финиш: ${esc(to.name)}`}</span>${b ? `<small>${more(b)}</small>` : ''}</div>`;
+  box.querySelector('.note').textContent = state || (guide.awake === false ? 'Экран может погаснуть, и я перестану вести. Отключи автоблокировку в настройках iPhone.' : 'Не гаси экран: без него iPhone не отдаёт GPS.');
+}
+$('#tomap').onclick = () => { if (guide) { guide.dark = false; drawGuide(); } };
 
 /* ---------- speed measurement ---------- */
 // append-only log; a run is never edited, only marked void once
@@ -442,27 +563,28 @@ function addRun(p) {
   runs.push({ t: s.t, sec: Math.round(s.sec), dist: Math.round(s.dist), avg: s.avg, max: s.max, drop: s.drop == null ? null : Math.round(s.drop), m: Math.round(c.m), msec: Math.round(c.sec) });
   store.set('runs', runs.slice(-300)); if (ride) ride.note = '';
 }
-async function keepAwake() {
-  try { ride.lock = await navigator.wakeLock.request('screen'); if (!ride) return; ride.awake = true; } catch { if (ride) ride.awake = false; }
+/* o: a speed run or guidance. Screen on and a steady stream of positions, both of which iOS drops when the app leaves the foreground */
+async function keepAwake(o) {
+  try { o.lock = await navigator.wakeLock.request('screen'); if (o.over) o.lock.release(); else o.awake = true; } catch { o.awake = false; }
 }
-function watchRide() {
-  if (ride.watch != null) navigator.geolocation.clearWatch(ride.watch);
-  ride.watch = navigator.geolocation.watchPosition(({ coords: k }) => {
-    if (!ride) return;
-    ride.err = ''; ride.rec.feed({ t: Date.now(), c: [k.longitude, k.latitude], alt: k.altitude, v: k.speed, acc: k.accuracy });
-    me = { c: [k.longitude, k.latitude], acc: k.accuracy, ts: Date.now() }; draw('me', FC([F(point(me.c), {})])); drawRide();
-  }, e => { if (ride) { ride.err = e.code === 1 ? 'Нет доступа к геолокации: разреши его в настройках iPhone' : 'Жду GPS'; drawRide(); } }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+function watchGps(o) {
+  if (o.watch != null) navigator.geolocation.clearWatch(o.watch);
+  o.watch = navigator.geolocation.watchPosition(({ coords: k }) => {
+    if (o.over) return;
+    o.err = ''; seen(k); o.fix(k); if (!o.over) o.draw();
+  }, e => { if (!o.over) { o.err = e.code === 1 ? 'Нет доступа к геолокации: разреши его в настройках iPhone' : 'Жду GPS'; o.draw(); } }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
 }
+const letGo = o => { o.over = true; if (o.watch != null) navigator.geolocation.clearWatch(o.watch); o.lock?.release?.().catch(() => { }); if (mate.on && watch == null) lookOut(); };
 function startRide() {
   if (!navigator.geolocation) return toast('Геолокация недоступна');
-  ride = { rec: recorder(addRun), t0: Date.now(), beat: Date.now(), note: '', err: '', awake: null, watch: null };
+  ride = { rec: recorder(addRun), t0: Date.now(), beat: Date.now(), note: '', err: '', awake: null, watch: null, draw: drawRide, fix: k => ride.rec.feed({ t: Date.now(), c: [k.longitude, k.latitude], alt: k.altitude, v: k.speed, acc: k.accuracy }) };
   const el = $('#ride'); el.hidden = false;
   el.innerHTML = '<div class="st"></div><div class="big"><span id="rv"></span><small>км/ч</small></div><div class="cur"></div><div class="note"></div><button id="hold"><i></i><span>Удерживай, чтобы закончить</span></button>';
   let hold; const btn = $('#hold'), up = () => { clearTimeout(hold); btn.classList.remove('on'); };
   btn.onpointerdown = () => { btn.classList.add('on'); hold = setTimeout(stopRide, 1500); }; // a pocket must not be able to stop it
   btn.onpointerup = btn.onpointercancel = btn.onpointerleave = up; btn.oncontextmenu = e => e.preventDefault();
   btn.onkeydown = e => { if (e.key === 'Enter' && !e.repeat) stopRide(); };
-  keepAwake(); watchRide(); drawRide();
+  keepAwake(ride); watchGps(ride); drawRide();
   ride.timer = setInterval(() => {
     const now = Date.now(); if (now - ride.beat > 15000) ride.note = 'Приложение засыпало: этот кусок не измерен';
     ride.beat = now; ride.rec.tick(now); drawRide();
@@ -470,10 +592,10 @@ function startRide() {
 }
 function stopRide() {
   if (!ride) return;
-  ride.rec.stop(); clearInterval(ride.timer); navigator.geolocation.clearWatch(ride.watch); ride.lock?.release?.().catch(() => { });
+  ride.rec.stop(); clearInterval(ride.timer); letGo(ride);
   const note = ride.note; ride = null; $('#ride').hidden = true; if (note) toast(note); runsPanel();
 }
-document.addEventListener('visibilitychange', () => { if (ride && document.visibilityState === 'visible') { keepAwake(); watchRide(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { for (const o of [ride, guide]) if (o) { keepAwake(o); watchGps(o); } if (mate.on && !ride && !guide) lookOut(); } });
 const facts = r => `${metres(r.dist)}, ${span(r.sec)}, макс. ${kmh(r.max)} км/ч${r.drop == null ? '' : `, −${Math.max(0, Math.round(r.drop))} м`}`;
 function drawRide() {
   if (!ride) return;
@@ -513,5 +635,6 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(r => r.active.postMessage('check')).catch(() => { offline = 'fail'; offText(); });
   navigator.storage?.persist?.();
 } else offline = 'none';
+if (mate.on || store.get('db-main', {}).out?.length) connect(); // a goodbye may still be waiting for the network
 const linked = inLink(location.hash), last = store.get('last');
 if (linked) open(linked); else if (last?.d === day()) open(last.r, last); else render();
