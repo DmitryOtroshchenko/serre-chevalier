@@ -84,7 +84,7 @@ input[type=range] { min-width: 0; height: 48px; accent-color: var(--ink); }
 #toast .row + .row { margin-top: 10px; padding-top: 10px; border-top: 1px solid #3a4854; } #toast .btn { background: var(--snow); color: var(--ink); min-height: 48px; }
 .near { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; margin-top: 6px; }
 .homes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 12px; } .homes .dim { grid-column: 1 / -1; }
-.homes button { min-height: 48px; border-radius: 10px; background: var(--field); font-size: 13px; font-weight: 600; padding: 0; }
+.homes button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 48px; border-radius: 10px; background: var(--field); font-size: 13px; font-weight: 600; padding: 0; }
 .mh { border-radius: 3px; background: var(--route); border: 3px solid var(--ink); }
 .row > .ends { flex: 1; min-width: 0; margin: 0; } .row:has(> .act) { margin: 8px 0; } .act { width: 46px; height: 46px; border-radius: 10px; background: var(--field); display: grid; place-items: center; flex: none; }
 .act svg { width: 24px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
@@ -105,3 +105,5 @@ input[type=range] { min-width: 0; height: 48px; accent-color: var(--ink); }
 #steps .note { font-size: 15px; padding: 14px 0; } #tomap { min-height: 64px; border-radius: 12px; background: #26323c; color: #fff; font-weight: 650; font-size: 20px; }
 #steps .ml { background: #000; border-color: #fff; } #steps .mw { border-color: #fff; }
 .mm { background: #8e3bd1; } #mates { display: flex; flex-direction: column; align-items: flex-start; margin-top: 4px; }
+#pal { display: flex; align-items: center; gap: 8px; min-height: 40px; margin-top: 6px; font-weight: 600; font-variant-numeric: tabular-nums; } #pal:empty { display: none; } #pal .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #pal .btn { min-height: 44px; }
+.where { background: #f2e8fb; border-radius: 10px; padding: 12px 14px; margin: 12px 0; } #met { margin-top: 10px; } #steps .st { white-space: pre-line; }

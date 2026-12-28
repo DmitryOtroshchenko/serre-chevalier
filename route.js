@@ -107,6 +107,13 @@ export function routeAround(g, from, to, opts) {
   return best;
 }
 
+/** Seconds from one place to every node, Infinity where there is no way. */
+export function reach(g, from, opts) {
+  const best = new Float64Array(g.nodes.length).fill(Infinity);
+  for (const a of aroundClosed(g, from, opts)) route(g, a, null, opts).forEach((s, i) => { if (s < best[i]) best[i] = s; });
+  return best;
+}
+
 function cut(line, t0, t1) { // part of a polyline between two fractions
   const L = line.slice(1).map((p, i) => dist(line[i], p)), T = L.reduce((a, b) => a + b, 0) || 1;
   const at = t => { let s = t * T, i = 0; while (i < L.length - 1 && s > L[i]) s -= L[i++]; const u = L[i] ? Math.min(1, s / L[i]) : 0, a = line[i], b = line[i + 1]; return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]; };
@@ -146,12 +153,13 @@ function heap() { // smallest .sec first
  * late: true to allow missed lifts (they come back with a negative margin, to explain why there is no route).
  * A lift counts as reachable when even the slow estimate gets there before the last ride. So every place keeps several
  * candidates: a later arrival can still win if its slow estimate is better.
+ * Without a goal (to = null) it returns the seconds to every node instead.
  */
 export function route(g, from, to, opts) {
   const { maxD = 3, speed = 60, queue = 180, closed = new Set(), per = -1, dep = null, late = false, only = null } = opts;
   const ok = e => only ? only.has(e.i) : !closed.has(closeKey(e)) && !(e.k === 'p' && (e.d ?? 0) > maxD);
   const N = g.nodes.length, best = new Float64Array(N + 1).fill(Infinity), Q = heap();
-  const fe = g.edges[from.e], te = g.edges[to.e], goal = to.node ?? N;
+  const fe = g.edges[from.e], te = to && g.edges[to.e], goal = to ? to.node ?? N : -1, first = to ? null : new Float64Array(N).fill(Infinity);
   const go = (l, node, e, t0, t1) => {
     const dir = t1 >= t0 ? 1 : -1, r = e.k === 'p' ? ski(e, l.v, speed / 3.6 * factor(e.d), t0, t1) : { sec: (dir > 0 ? e.sec : e.rev) * Math.abs(t1 - t0), v: 0 };
     const s = r.sec, q = e.k === 'l' ? queue : 0;
@@ -162,25 +170,27 @@ export function route(g, from, to, opts) {
     if (n.hi < best[node]) Q.push(n);
   };
   const off = p => p.off > 15 ? p.off : 0, walk = p => off(p) && off(p) + (p.up ?? 0) * 6; // metres off the network; seconds at 1 m/s, +6 s per metre climbed
-  const tIn = walk(from), tOut = walk(to), start = { v: 0, node: from.node ?? -1, sec: tIn, lo: tIn, hi: tIn * SLOW.w };
+  const tIn = walk(from), tOut = to ? walk(to) : 0, start = { v: 0, node: from.node ?? -1, sec: tIn, lo: tIn, hi: tIn * SLOW.w };
   if (from.node != null) Q.push(start);
   else { // already standing on this piste, so it is usable whatever the filter says
     go(start, fe.b, fe, from.t, 1);
     if (fe.rev != null) go(start, fe.a, fe, from.t, 0);
-    if (to.node == null && fe === te && (to.t >= from.t || fe.rev != null)) go(start, N, fe, from.t, to.t);
+    if (to && to.node == null && fe === te && (to.t >= from.t || fe.rev != null)) go(start, N, fe, from.t, to.t);
   }
   let end = null;
   while (Q.size) {
     const l = Q.pop(), u = l.node;
     if (l.hi >= best[u]) continue;
     if (u === goal) { end = l; break; }
+    if (first && l.sec < first[u]) first[u] = l.sec;
     best[u] = dep == null || late ? -Infinity : l.hi; // without a clock the first arrival is simply the best one
-    if (to.node == null && ok(te)) {
+    if (to && to.node == null && ok(te)) {
       if (u === te.a) go(l, N, te, 0, to.t);
       if (u === te.b && te.rev != null) go(l, N, te, 1, to.t);
     }
     for (const [i, dir] of g.out[u]) { const e = g.edges[i]; if (ok(e)) go(l, dir > 0 ? e.b : e.a, e, dir > 0 ? 0 : 1, dir > 0 ? 1 : 0); }
   }
+  if (first) return first;
   if (!end) return null;
   const legs = []; for (let l = end; l.prev; l = l.prev) legs.unshift(l);
 

@@ -19,7 +19,8 @@ export function db(name, changed = () => { }) {
   let { doc = {}, out = [] } = JSON.parse(localStorage[key] ?? '{}'), live = false, busy = false, sending = false, timer; // out: patches not delivered yet, they survive a restart
   const save = () => { localStorage[key] = JSON.stringify({ doc, out }); };
   const ask = async (o = {}) => { const r = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(15e3), ...o }); if (!r.ok) throw Object.assign(Error(r.status), { status: r.status }); return r.json(); };
-  const self = { on: true, get data() { return out.reduce(merge, doc); }, get live() { return live; }, get waiting() { return out.length; }, set(p) { out.push(out.length > (sending ? 1 : 0) ? join(out.pop(), p) : p); save(); changed(); sync(); }, sync };
+  const self = { on: true, every: null, // ms between questions while something urgent goes on
+     get data() { return out.reduce(merge, doc); }, get live() { return live; }, get waiting() { return out.length; }, set(p) { out.push(out.length > (sending ? 1 : 0) ? join(out.pop(), p) : p); save(); changed(); sync(); }, sync };
   async function sync() {
     if (busy || document.hidden || !(self.on || out.length)) return; busy = true; clearTimeout(timer);
     const was = JSON.stringify([self.data, live, out.length]);
@@ -30,7 +31,7 @@ export function db(name, changed = () => { }) {
       live = sending = false;
       if (e.status === 404) await ask({ method: 'POST', headers: json, body: '{}' }).catch(() => { }); // the document is gone: start a new one
     }
-    busy = false; timer = setTimeout(sync, !out.length ? EVERY : live ? 0 : 5e3);
+    busy = false; timer = setTimeout(sync, !out.length ? self.every ?? EVERY : live ? 0 : 5e3);
     if (was !== JSON.stringify([self.data, live, out.length])) changed();
   }
   document.addEventListener('visibilitychange', sync); addEventListener('online', sync); sync();

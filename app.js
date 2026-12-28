@@ -3,6 +3,7 @@ import { prepare, snap, routeAround, encode, decode, closeKey, norm, dist, hours
 import { recorder, stats, byLift, calibrate } from './speed.js';
 import { follower } from './follow.js';
 import { db } from './db.js';
+import { common, meetings, stale } from './meet.js';
 
 const $ = s => document.querySelector(s), sheet = $('#sheet');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
@@ -120,7 +121,7 @@ const edgePlace = (e, p) => {
   return { ...s, key: closeKey(e), name: e.n || `${ONE[e.d ?? 1]} трасса`, mark: 'm' + (e.d ?? 1), sub: `${e.d == null ? 'Сложность не указана' : ONE[e.d]} · ${s.z} м` };
 };
 const foodPlace = f => { const s = snap(g, f.geometry.coordinates); return s && { ...s, off: s.dist, at: f.geometry.coordinates, name: f.properties.n, mark: 'mf', sub: `Еда · ${f.properties.z} м` }; };
-const mins = s => s < 60 ? `${Math.max(5, Math.round(s / 5) * 5)} с` : `${Math.round(s / 60)} мин`;
+const mins = s => s < 60 ? `${Math.max(5, Math.round(s / 5) * 5)} с` : s < 3570 ? `${Math.round(s / 60)} мин` : `${Math.round(s / 60) / 60 | 0} ч ${Math.round(s / 60) % 60} мин`;
 
 map.on('click', ev => {
   const { x, y } = ev.point, box = r => [[x - r, y - r], [x + r, y + r]], c = [ev.lngLat.lng, ev.lngLat.lat];
@@ -147,8 +148,9 @@ function segs(l, c) { return l.slice(1).map((b, i) => { const a = l[i], k = 7872
 const full = p => { if (p.hub) return `Возврат в ${p.name}`; const e = p.key && g.edges[p.e]; return !e?.n ? p.name : `${e.k === 'l' ? TYPE[e.t] : 'Трасса'} ${e.n}`; };
 /** With a route chosen a tap only shows what is there; the one thing it offers is KO. */
 function peek(l) {
-  const line = p => { const e = p.key && g.edges[p.e], off = closed.has(p.key); return `<div class="row"><span class="grow"><b>${esc(full(p))}</b><br>${off ? 'В списке нерабочих' : e?.k === 'l' ? liftHours(e) : p.hub ? 'Чтобы ехать сюда, выбери «Другой финиш»' : esc(p.sub)}</span>${e ? `<button class="btn" data-pk="${l.indexOf(p)}">${off ? 'Снять КО' : 'КО'}</button>` : ''}</div>`; };
+  const line = p => { const e = p.key && g.edges[p.e], off = closed.has(p.key); if (p.mate) return `<div class="row"><span class="grow"><b>${esc(p.name)}</b><br>${esc(p.sub)}</span><button class="btn" data-meet="${esc(p.mate)}">Встретиться</button></div>`; return `<div class="row"><span class="grow"><b>${esc(full(p))}</b><br>${off ? 'В списке нерабочих' : e?.k === 'l' ? liftHours(e) : p.hub ? 'Чтобы ехать сюда, выбери «Другой финиш»' : esc(p.sub)}</span>${e ? `<button class="btn" data-pk="${l.indexOf(p)}">${off ? 'Снять КО' : 'КО'}</button>` : ''}</div>`; };
   toast(l.slice(0, 3).map(line).join(''), 8000, true); const shown = Date.now();
+  $('#toast').querySelectorAll('[data-meet]').forEach(b => b.onclick = () => { if (Date.now() - shown > 350) { $('#toast').hidden = true; call(b.dataset.meet); } });
   $('#toast').querySelectorAll('[data-pk]').forEach(b => b.onclick = () => { const p = l[b.dataset.pk], e = g.edges[p.e]; if (Date.now() - shown > 350) koInRoute([p.key], e, !closed.has(p.key)); }); // the hint opens under the finger: a double tap must not press it
 }
 function choose(p, fly) {
@@ -175,7 +177,7 @@ function lookOut() {
     if (f) { toast(e.code === 1 ? 'Нет доступа к геолокации: разреши его в настройках iPhone' : 'GPS пока не поймал спутники'); f(null); }
   }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
 }
-const seen = k => { me = { c: [k.longitude, k.latitude], acc: k.accuracy, ts: Date.now() }; draw('me', FC([F(point(me.c), {})])); report(); };
+const seen = k => { const first = !me; me = { c: [k.longitude, k.latitude], acc: k.accuracy, ts: Date.now() }; draw('me', FC([F(point(me.c), {})])); if (first && $('.where')) render(); if (!guide && meeting() && !pair.there && dist(me.c, meeting().c) < NEAR) return arrived(); report(); };
 const mePlace = () => {
   const s = me && snap(g, me.c, { max: 500 });
   return s && { ...s, off: s.dist, at: me.c, name: 'Моё место', mark: 'mme', gps: true };
@@ -215,21 +217,21 @@ twist._isBelowThreshold = function (v) { return map.getTerrain() ? Math.abs(v.an
 const mate = { on: false, n: '', id: Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, 0)).join(''), ...store.get('mate', {}) };
 let net = null, sent = 0;
 function connect() {
-  net ??= db(['localhost', '127.0.0.1'].includes(location.hostname) ? 'test' : 'main', drawMates); net.on = mate.on;
+  net ??= db(['localhost', '127.0.0.1'].includes(location.hostname) ? 'test' : 'main', news); net.on = mate.on;
   if (mate.on) { net.sync(); if (watch == null && !ride && !guide && navigator.geolocation) lookOut(); }
 }
-function report() { // every request counts against a daily limit shared by all
-  if (!mate.on || !net || !onMap(me.c) || me.acc > 200 || Date.now() - sent < 60e3) return;
-  sent = Date.now(); net.set({ loc: { [mate.id]: { n: mate.n, c: me.c.map(x => +x.toFixed(5)), t: me.ts } } });
+function report(now) { // every request counts against a daily limit shared by all
+  if (!mate.on || !net || !me || !onMap(me.c) || me.acc > 200 || (!now && Date.now() - sent < 60e3)) return;
+  sent = Date.now(); net.set({ loc: { [mate.id]: { n: mate.n, c: me.c.map(x => +x.toFixed(5)), t: me.ts, o: [opt.maxD, opt.blue], m: pair ? { id: pair.id, eta: eta() } : null } } }); // o, m: what a meeting needs to know
 }
 /** Others seen today. Anybody can write to the document, so nothing in it is taken on trust. */
 function friends() {
   const l = net?.data?.loc, now = Date.now(); if (!mate.on || !l || typeof l !== 'object') return [];
   return Object.entries(l).filter(([id, v]) => id !== mate.id && typeof v?.n === 'string' && v.n.trim() && Array.isArray(v.c) && v.c.length === 2 && v.c.every(Number.isFinite) && onMap(v.c) && Number.isFinite(v.t) && day(new Date(v.t)) === day())
-    .map(([id, v]) => ({ id, n: v.n.trim().slice(0, 20), c: v.c, t: Math.min(now, v.t) })).sort((a, b) => b.t - a.t).slice(0, 20);
+    .map(([id, v]) => ({ id, n: v.n.trim().slice(0, 20), c: v.c, t: Math.min(now, v.t), o: Array.isArray(v.o) && [0, 1, 2, 3].includes(v.o[0]) && v.o[1] >= 10 && v.o[1] <= 100 ? v.o : null, m: typeof v.m?.id === 'string' ? { id: v.m.id, eta: Number.isFinite(v.m.eta) ? v.m.eta : null } : null })).sort((a, b) => b.t - a.t).slice(0, 20);
 }
 const ago = t => { const m = Math.floor((Date.now() - t) / 60e3); return m < 2 ? 'только что' : m < 60 ? `${m} мин назад` : `${m / 60 | 0} ч${m % 60 ? ` ${m % 60} мин` : ''} назад`; };
-const matePlace = m => { const s = snap(g, m.c, { max: 500 }); return s && { ...s, off: s.dist, at: m.c, name: m.n, mark: 'mm', sub: `${ago(m.t)}, ${s.z} м` }; };
+const matePlace = m => { const s = snap(g, m.c, { max: 500 }); return s && { ...s, off: s.dist, at: m.c, name: m.n, mark: 'mm', mate: m.id, sub: `${ago(m.t)}, ${s.z} м` }; };
 const mateRows = () => friends().map(m => `<button class="link" data-mate="${esc(m.id)}">${esc(m.n)}, ${ago(m.t)}</button>`).join('') || `<span class="dim">${net?.live ? 'Пока никого' : 'Нет связи, покажу, когда появится'}</span>`;
 function drawMates() {
   draw('mates', FC(friends().map(m => F(point(m.c), { id: m.id, n: `${m.n}\n${ago(m.t)}`, old: Date.now() - m.t > 30 * 60e3 }))));
@@ -240,7 +242,95 @@ const onMates = () => on('[data-mate]', b => {
   if (p && !(from && to)) return choose(p, true);
   if (guide) guide.follow = false; back(); map.easeTo({ center: m.c, zoom: Math.max(14, map.getZoom()) }); // a chosen route stays
 });
-setInterval(() => { if (mate.on && !document.hidden) drawMates(); }, 30e3); // the age grows by itself
+setInterval(() => { if (mate.on && !document.hidden) { drawMates(); drawPal(); } }, 30e3); // the age grows by itself
+
+/* ---------- meeting ---------- */
+// One calls, the other agrees, then both are guided to the same place by their own level and speed. The place never moves by itself:
+// a phone without network would keep riding to the old one. Another place is another call.
+const NEAR = 40, spots = [ // where people can find each other: stations and restaurants
+  ...lifts.filter(e => !isSmall(e)).flatMap((e, i, l) => [e.a, e.b].map((n, t) => { const [x, y, z] = g.nodes[n], twin = l.some(o => o !== e && o.n === e.n); return { e: e.i, node: n, t, dist: 0, pt: [x, y], z, key: null, lift: closeKey(e), name: `${twin ? `${TYPE[e.t]} ` : ''}${e.n || TYPE[e.t]}, ${t ? 'наверху' : 'внизу'}`, mark: 'ml', sub: `${TYPE[e.t]} · ${z} м` }; })),
+  ...pois.features.filter(f => f.properties.c === 'food').map(foodPlace).filter(Boolean).map(p => ({ ...p, food: true })),
+];
+const spotAt = c => { const d = p => dist(p.at ?? p.pt, c), p = spots.reduce((a, b) => d(b) < d(a) ? b : a); return d(p) < 30 ? p : null; };
+let pair = store.get('pair', null), calling = null, palWas; // pair: { id of the meeting, there, link for the other one }; calling: { id whom, list }
+const keepPair = p => { pair = p; store.set('pair', p); palWas = undefined; };
+const mine = () => mate.on ? meetings(net?.data, mate.id) : [], friend = id => friends().find(m => m.id === id);
+const meeting = () => pair && (mine().find(m => m.id === pair.id && !m.end) ?? null);
+/** The latest call from a friend that still waits for an answer. */
+const invited = () => { const now = meeting(); return mine().find(m => !m.mine && !m.yes && !m.end && Date.now() - m.t < 3600e3 && m.t > (now?.t ?? 0) && friend(m.who) && spotAt(m.c)) ?? null; };
+const at = ms => { const d = new Date(ms); return `≈${hm(d.getHours() * 60 + d.getMinutes())}`; };
+/** When I get there: ms, 0 once there, null when unknown. */
+const eta = () => { const s = guide?.f.state; return pair?.there ? 0 : guide ? s.found && !s.lost ? Math.round(finish()) : null : plan ? Math.round(plan.at + plan.sec * 1000) : null; };
+const skill = m => { const { per, dep } = service(true); return { ...opt, speed: opt.blue, ...(m?.o && { maxD: m.o[0], speed: m.o[1] }), closed: new Set(closed.keys()), per, dep }; };
+
+function call(id) {
+  if (!me || Date.now() - me.ts >= 60e3) say('Ищу тебя'); // also wakes the voice: iOS lets a page speak only from a tap
+  calling = { id }; sel = null; render();
+  locate(m => {
+    if (calling?.id !== id) return; const f = friend(id), a = m && mePlace(), b = f && matePlace(f);
+    if (!a || !b) { calling = null; if (m) toast(a ? `${f?.n ?? 'Друг'}: далеко от трасс` : 'Ты не на склоне'); return render(); }
+    calling = { id, t: Date.now(), list: common(g, spots.filter(s => !closed.has(s.lift)), { from: a, opts: skill() }, { from: b, opts: skill(f) }) }; render();
+  });
+}
+function callPanel() {
+  const f = friend(calling.id), l = calling.list; if (!f) { calling = null; return render(); }
+  const row = ({ to: p, mine: a, his: b }, i) => `<button class="item" data-i="${i}"><i class="mark ${p.mark}"></i><span class="grow"><b>${esc(p.name)}</b><br><span class="dim">${a.sec < 45 ? 'ты уже там' : `ты ${mins(a.sec)}`}, ${esc(f.n)} ${b.sec < 45 ? 'уже там' : mins(b.sec)}</span></span><b>${at(calling.t + Math.max(a.sec, b.sec) * 1000)}</b></button>`;
+  panel(`<div class="row"><i class="mark mm"></i><div class="grow"><h2>Встреча: ${esc(f.n)}</h2><div class="dim">${Date.now() - f.t < 180e3 ? 'Где вы оба будете раньше всего' : `Точка друга: ${ago(f.t)}, время примерное`}</div></div><button class="x" aria-label="Закрыть">×</button></div>
+    ${f.o ? '' : `<div class="warn">У друга старая версия карты: приглашение там не появится, пока её не откроют при интернете.</div>`}
+    <div class="scroll">${!l ? '<p class="dim" style="padding:14px 0">Ищу тебя и считаю</p>' : l.map(row).join('') || `<div class="warn">Нет места, куда вы оба доедете${service().day !== 'Сегодня' ? ': подъёмники уже закрыты' : ' по своим трассам'}.</div>`}</div>`);
+  on('.x', () => { calling = null; render(); }); on('[data-i]', b => { const x = l[b.dataset.i], id = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, 0)).join('');
+    join(id, x.to, { ...stale(net.data), [id]: { a: mate.id, b: f.id, c: (x.to.at ?? x.to.pt).map(v => +v.toFixed(5)), t: Date.now() } }, encode(g, x.his.from, x.his.to, x.his.edges)); });
+}
+/** Both sides end up here: remember the meeting, tell the other one, go. */
+function join(id, p, patch, link) {
+  for (const m of mine()) if (m.id !== id && !m.end && (m.id === pair?.id || (!m.mine && !m.yes))) patch[m.id] = { end: mate.id }; // one meeting at a time
+  stopGuide(); calling = sel = picking = fixed = null; tomorrow = shared = false; keepPair({ id, there: false, link });
+  net.set({ meet: patch }); from = mePlace(); to = { ...p }; go(false);
+  if (dist(me.c, p.at ?? p.pt) < NEAR) return arrived();
+  if (plan) { startGuide(); onGuide({}); } if (!pair.there) report(true);
+}
+function invitePanel(m) {
+  const f = friend(m.who), p = spotAt(m.c), a = mePlace(), r = a && routeAround(g, a, { ...p }, skill());
+  panel(`<div class="row"><i class="mark mm"></i><div class="grow"><h2>${esc(f.n)} зовёт встретиться</h2><div class="dim">${Date.now() - m.t < 120e3 ? '' : `${ago(m.t)}. `}${esc(p.sub)}</div></div></div>
+    <div class="where"><b>${esc(p.name)}</b><br>${r ? r.sec < 45 ? 'Ты уже там' : `Ты там через ${mins(r.sec)}` : a ? 'Туда нет дороги по твоим трассам' : 'Ищу тебя'}${f.m?.id === m.id && f.m.eta != null ? `, ${esc(f.n)} ${f.m.eta ? at(f.m.eta) : 'уже там'}` : ''}</div>
+    <div class="row"><button class="btn grow" id="nope">Не могу</button>${a && !r ? '' : '<button class="btn main grow" id="yes">Поехали</button>'}</div><button class="link" id="other">Предложить другую точку</button>`);
+  on('#nope', () => { net.set({ meet: { [m.id]: { end: mate.id } } }); render(); }); on('#other', () => call(m.who));
+  on('#yes', () => { if (!me || Date.now() - me.ts >= 60e3) say('Ищу тебя'); locate(x => { if (!x) return; const a = mePlace(); if (!a) return toast('Ты не на склоне'); if (!routeAround(g, a, { ...p }, skill())) return render(); join(m.id, p, { [m.id]: { yes: Date.now() } }); }); });
+}
+function arrived() {
+  stopGuide(); keepPair({ ...pair, there: true }); say('Ты на месте'); report(true); calling = sel = picking = null; render();
+}
+function therePanel() {
+  panel(`<h2>Ты на месте</h2><div class="ends dim">${esc(to.name)}</div><div id="pal"></div><button class="btn main wide" id="met">Встретились</button>`); drawPal(); on('#met', clear);
+}
+/** Meeting over for me: found each other, gave up, or going somewhere else. */
+function leave() { const id = pair.id; keepPair(null); if (net && mate.on) { net.set({ meet: { [id]: { end: mate.id } } }); report(true); } }
+const palState = m => { const f = friend(m.who); return m.end ? 'end' : f?.m?.id === m.id && f.m.eta === 0 ? 'here' : m.mine && !m.yes ? 'wait' : 'yes'; };
+function palText(m) {
+  const f = friend(m.who), n = f?.n ?? 'Друг', s = palState(m), t = f?.m?.id === m.id && f.m.eta;
+  return s === 'wait' ? net.live ? `${n}: жду ответа` : `Нет связи, ${n} пока не знает` : s === 'here' ? `${n} на месте` : t > Date.now() ? `${n} едет, ${at(t)}` : `${n} едет`;
+}
+function drawPal() { // how the other one is doing
+  const el = $('#pal'), m = meeting(); if (!el) return; if (!m) return el.innerHTML = '';
+  const ask = palState(m) === 'wait' && pair.link; el.innerHTML = `<i class="mark mm"></i><span class="grow">${esc(palText(m))}</span>${ask ? '<button class="btn" id="tell">Написать</button>' : ''}`;
+  on('#tell', () => send(`Встречаемся: ${to.name}. Открой карту и нажми «Поехали».\n${SITE}#r=${pair.link}`));
+}
+/** Something came from the shared document. */
+let invitedWas = null, palsWas = '';
+function news() {
+  drawMates(); if (!mate.on) { if (palsWas) { palsWas = ''; if ($('[data-hub]') && !picking) render(); } return; }
+  const m = pair && mine().find(x => x.id === pair.id), s = m ? palState(m) : null, inv = invited(), f = m && friend(m.who), n = f?.n ?? 'Друг', free = !sheet.classList.contains('full') && !picking && !calling;
+  net.every = pair || inv ? 10e3 : null; let redraw = false; const ids = pals(); if (ids !== palsWas) { palsWas = ids; redraw = !!$('[data-hub]'); }
+  if (pair && !m) { keepPair(null); redraw = true; } // too old, or somebody wiped the document
+  if (m && s !== palWas) {
+    if (palWas && s === 'yes') { const min = f?.m?.eta && Math.max(1, Math.round((f.m.eta - Date.now()) / 60e3)); say(`${n} едет${min ? `, будет через ${plural(min, 'минуту', 'минуты', 'минут')}` : ''}`); }
+    if (palWas && s === 'here') say(`${n} на месте`);
+    const met = pair.there && palWas === 'here'; palWas = s;
+    if (s === 'end') { const there = pair.there, t = m.yes || !m.mine ? `${n}: встреча закончена` : `${n}: не могу`; keepPair(null); if (!met && inv?.who !== m.who) { say(t); toast(t, 8000); } if (there) return clear(); redraw = true; } // the same person has just offered another place: that call speaks for itself
+  }
+  if (inv?.id !== invitedWas) { invitedWas = inv?.id; redraw = true; if (inv) say(`${friend(inv.who).n} зовёт встретиться.`, spotAt(inv.c).name); }
+  if (redraw && free) render(); else drawPal(); if (guide) drawGuide();
+}
 
 /* ---------- routing ---------- */
 function goTo(p) {
@@ -254,9 +344,9 @@ function goTo(p) {
 }
 /** What the clock means right now. dep: seconds since midnight while lifts run, null when planning ahead. */
 let tomorrow = false;
-function service() {
+function service(live = !!pair) { // live: also after closing time, when only the way down is left
   const now = new Date(), min = now.getHours() * 60 + now.getMinutes(), p = period(g, day(now));
-  if (!tomorrow && p >= 0 && min <= SHIFT[p].close) return { per: p, dep: min < SHIFT[p].open ? null : min * 60 + now.getSeconds(), day: 'Сегодня' };
+  if (!tomorrow && p >= 0 && (live || min <= SHIFT[p].close)) return { per: p, dep: !live && min < SHIFT[p].open ? null : min * 60 + now.getSeconds(), day: 'Сегодня' };
   const t = new Date(now); t.setDate(t.getDate() + 1);
   return { per: period(g, day(t)), dep: null, day: 'Завтра' };
 }
@@ -272,7 +362,8 @@ const compute = (maxD = opt.maxD, x = {}) => {
 };
 function go(fit = true) {
   if (!from || !to) return render();
-  plan = compute();
+  { const m = meeting(); if (m && dist(to.at ?? to.pt, m.c) > NEAR) leave(); } // another finish
+  plan = compute(); if (plan) plan.at = Date.now();
   store.set('last', { d: day(), r: encode(g, from, to, fixed ? [...fixed] : []), s: shared && !!fixed });
   draw('route', FC((plan?.steps ?? []).map(s => F(line(s.line), { k: s.k }))));
   if (guide) { if (!plan) stopGuide(); else if (way(plan) !== guide.way) { guide.f = follower(plan.steps); guide.way = way(plan); if (me) onGuide({}); } }
@@ -301,7 +392,7 @@ function fit3d(c) {
   const end = get(); map.jumpTo(start); map.easeTo({ ...end, duration: 500 });
 }
 function clear() {
-  stopGuide();
+  stopGuide(); if (meeting()) leave(); keepPair(null);
   store.set('last', null); if (location.hash) history.replaceState(null, '', location.pathname);
   tomorrow = shared = false; from = to = sel = plan = picking = fixed = null; draw('route', FC([])); render(); }
 /* out of order: stays on the list until removed by hand */
@@ -336,6 +427,9 @@ const SITE = ['localhost', '127.0.0.1'].includes(location.hostname) ? 'https://d
 async function share() {
   // one string: given text and url apart, iOS hands them over as two items and the receiver may keep only the text
   const msg = `${from.gps ? 'Маршрут до' : `${from.name} →`} ${to.name}, ${range(plan)}\n${SITE}#r=${encode(g, plan.from, plan.to, plan.edges)}`;
+  send(msg);
+}
+async function send(msg) {
   if (navigator.share) try { return await navigator.share({ text: msg }); } catch (e) { if (e.name === 'AbortError') return; }
   try { await navigator.clipboard.writeText(msg); toast('Ссылка скопирована'); } catch { prompt('Скопируй ссылку', msg); }
 }
@@ -358,6 +452,8 @@ const plural = (n, a, b, c) => n + ' ' + (n % 10 === 1 && n % 100 !== 11 ? a : n
 
 function render() {
   draw('pins', FC([from && F(point(from.at ?? from.pt), { c: 'from' }), (sel ?? to) && F(point((sel ?? to).at ?? (sel ?? to).pt), { c: 'to' })].filter(Boolean)));
+  const inv = !picking && !calling && invited(); if (calling) return callPanel(); if (inv) return invitePanel(inv);
+  if (pair?.there && meeting() && to && !picking) return therePanel();
   if (picking) {
     panel(`<div class="row"><div class="grow"><h2>${picking === 'from' ? 'Откуда?' : 'Куда?'}</h2><div class="dim">Ткни на карте или найди по названию</div></div><button class="x" aria-label="Закрыть">×</button></div>
       <div class="row" style="margin-top:12px"><button class="btn ask" id="find">Найти</button>${picking === 'from' ? '<button class="btn" id="gps">Моё место</button>' : ''}</div>${picking === 'to' ? homes() : ''}`);
@@ -367,20 +463,21 @@ function render() {
   } else if (sel) {
     const near = (sel.near ?? []).filter(q => q.key !== sel.key), off = closed.has(sel.key), lift = sel.key && g.edges[sel.e].k === 'l' ? g.edges[sel.e] : null;
     panel(`<div class="row"><i class="mark ${sel.mark}"></i><div class="grow"><h2>${esc(sel.hub ? full(sel) : sel.name)}</h2><div class="dim">${esc(sel.sub)}</div>${sel.info ? `<div class="dim">${esc(sel.info)}</div>` : ''}${off ? `<b class="tight">${lift ? 'Отмечен как нерабочий' : 'Отмечена как закрытая'}</b>` : lift ? `<b>${liftHours(lift)}</b>` : ''}</div><button class="x" aria-label="Закрыть">×</button></div>
-      <div class="row" style="margin-top:12px"><button class="btn main grow" id="to">Сюда</button><button class="btn grow" id="from">Отсюда</button>${sel.key ? `<button class="btn" id="shut">${off ? 'Снять КО' : 'КО'}</button>` : ''}</div>
+      <div class="row" style="margin-top:12px">${sel.mate ? '<button class="btn main grow" id="meet">Встретиться</button>' : ''}<button class="btn ${sel.mate ? '' : 'main grow'}" id="to">Сюда</button><button class="btn ${sel.mate ? '' : 'grow'}" id="from">Отсюда</button>${sel.key ? `<button class="btn" id="shut">${off ? 'Снять КО' : 'КО'}</button>` : ''}</div>
       ${near.length ? `<div class="near"><span class="dim">Рядом:</span>${near.map((q, i) => `<button class="link" data-near="${i}">${esc(full(q))}</button>`).join('')}</div>` : ''}`);
     on('[data-near]', b => { const q = near[b.dataset.near]; q.near = sel.near; sel = q; render(); });
-    on('.x', () => { sel = null; render(); }); on('#to', () => goTo(sel));
+    on('.x', () => { sel = null; render(); }); on('#to', () => goTo(sel)); on('#meet', () => call(sel.mate));
     on('#from', () => { from = sel; sel = null; if (to) go(); else { picking = 'to'; render(); } });
     on('#shut', () => { setKo([sel.key], off ? null : lift || g.edges[sel.e].n ? sel.name : 'без названия'); render(); });
   } else if (from && to) routePanel();
   else {
     if (fresh && !ride) return location.reload();
-    panel(`<div class="row"><button class="btn ask" id="find">Куда едем?</button><button class="btn" id="set">Настройки</button></div>${homes()}${koLink()}${offline === 'done' ? '' : `<div class="dim" id="off" style="margin-top:8px"></div>`}`);
-    on('#ko', koPanel); on('#find', search); on('#set', settings); on('[data-hub]', b => goTo({ ...hubs[b.dataset.hub] })); offText();
+    panel(`<div class="row"><button class="btn ask" id="find">Куда едем?</button><button class="btn" id="set">Настройки</button></div>${homes()}${pals()}${koLink()}${offline === 'done' ? '' : `<div class="dim" id="off" style="margin-top:8px"></div>`}`);
+    on('#ko', koPanel); on('#find', search); on('#set', settings); on('[data-hub]', b => goTo({ ...hubs[b.dataset.hub] })); on('[data-meet]', b => call(b.dataset.meet)); offText();
   }
 }
 const homes = () => `<div class="homes"><div class="dim">Возврат в долину</div>${hubs.map((h, i) => `<button data-hub="${i}">${h.name}</button>`).join('')}</div>`;
+const pals = () => { const l = friends().filter(matePlace).slice(0, 4); return l.length ? `<div class="homes"><div class="dim">Встретиться</div>${l.map(m => `<button data-meet="${esc(m.id)}">${esc(m.n)}</button>`).join('')}</div>` : ''; };
 const koLink = () => closed.size ? `<button class="link" id="ko">Не работает: ${esc(koList().map(c => c.short).join(', '))}</button>` : '';
 function routePanel() {
   const lv = `<div class="levels" role="group" aria-label="Максимальная сложность">${LEVEL.map((l, i) => `<button data-d="${i}" aria-pressed="${opt.maxD === i}"><i class="mark m${i}"></i>${l}</button>`).join('')}</div>`;
@@ -414,7 +511,7 @@ function routePanel() {
     // folded: two lines and the map; unfolded: everything. Under way the two lines are filled by drawGuide
     const lost = guide?.f.state.lost, brief = bad.length ? `<div class="ends tight">По пути нерабочее: ${esc(bad.join(', '))}</div>` : q ? `<div class="ends tight">Мало запаса: ${esc(liftName(q))} до ${hm(q.h.last)}</div>` : ends;
     const side = !opt.fold ? '' : lost ? '<button class="btn" id="re">Пересчитать</button>' : guide ? '<button class="btn" id="dark">Шаги</button>' : '<button class="btn main" id="lead">Вести</button>';
-    const head = `<div class="row head"><button class="lines" id="lines">${guide ? '' : `<div class="time">${range(r)}</div>${opt.fold ? brief : ends}`}</button>${side}<button id="fold" aria-expanded="${!opt.fold}" aria-label="${opt.fold ? 'Развернуть маршрут' : 'Свернуть маршрут'}"><svg viewBox="0 0 24 24"><path d="${opt.fold ? 'M3.5 16.5 12 8l8.5 8.5' : 'M3.5 8 12 16.5 20.5 8'}"/></svg></button></div>`;
+    const head = `<div class="row head"><button class="lines" id="lines">${guide ? '' : `<div class="time">${range(r)}</div>${opt.fold ? brief : ends}`}</button>${side}<button id="fold" aria-expanded="${!opt.fold}" aria-label="${opt.fold ? 'Развернуть маршрут' : 'Свернуть маршрут'}"><svg viewBox="0 0 24 24"><path d="${opt.fold ? 'M3.5 16.5 12 8l8.5 8.5' : 'M3.5 8 12 16.5 20.5 8'}"/></svg></button></div>${pair ? '<div id="pal"></div>' : ''}`;
     if (opt.fold) panel(head); else panel(head
       + `<div class="row bar">${guide ? '<button class="btn grow" id="halt">Закончить</button><button class="btn" id="dark">Шаги</button>' : `<button class="btn main grow" id="lead">Вести</button>${drop}`}${icon('share', 'Поделиться маршрутом', 'M12 15V3M8 6.5 12 2.7l4 3.8M6.5 10H5v11h14V10h-1.5')}${gear}</div>`
       + `<div class="scroll">${fixed && shared ? `<div class="dim">Маршрут по ссылке, время под твою скорость</div>` : ''}${bad.length ? `<div class="warn"><b>По пути нерабочее:</b> ${esc(bad.join(', '))}. Нажми «КО» у этого шага, чтобы объехать.</div>` : ''}${r.dep == null ? `<b>${s.per < 0 ? 'Сезон закрыт, часы работы не учтены' : `Расчёт на ${s.day.toLowerCase()}, без учёта закрытия`}</b>` : `<b>Прибытие ${clock(r.lo)}–${clock(r.hi)}</b>, выезд ${clock(0)}`}
@@ -423,7 +520,7 @@ function routePanel() {
       ${r.steps.map(step).join('')}${tail}</div>`);
     on('.hit', b => fitTo(r.steps[b.dataset.i].line)); on('[data-ko]', b => koInRoute(r.steps[b.dataset.ko].keys, r.steps[b.dataset.ko]));
     on('#fold', fold); on('#lines', fold); on('#lead', startGuide); on('#halt', () => { stopGuide(); go(); }); on('#dark', () => { guide.dark = true; drawGuide(); });
-    if (guide) { drawGuide(); sheet.querySelector('.now')?.scrollIntoView({ block: 'center' }); }
+    drawPal(); if (guide) { drawGuide(); sheet.querySelector('.now')?.scrollIntoView({ block: 'center' }); }
   }
   on('#drop', askDrop); on('#share', share); on('#set', settings); on('[data-d]', b => { fixed = null; opt.maxD = +b.dataset.d; store.set('opt', opt); again(); }); on('#ko', koPanel);
   on('#tmr', () => { tomorrow = true; go(false); }); on('#re', () => here(ok => ok && go())); on('#chg', () => { picking = 'from'; render(); }); on('#dst', () => { picking = 'to'; render(); });
@@ -475,14 +572,14 @@ function settings() {
       <div class="dim" id="spd" style="margin-top:8px"></div><button class="link" id="runs">Замеры за сегодня</button></div>
     <div class="set">Очередь на подъёмник${seg('queue', [[0, 'Нет'], [180, '3 мин'], [360, '6 мин'], [600, '10 мин']])}</div>
     <div class="set">Друзья на карте${mate.on ? `<div id="mates">${mateRows()}</div><div class="dim">Друзья видят тебя как «${esc(mate.n)}». Точка обновляется, пока карта открыта на экране.</div><button class="link" id="nomate">Убрать меня с карты</button>`
-    : `<form id="mateon" class="row" style="margin:8px 0"><input type="text" name="n" class="grow" maxlength="20" placeholder="Твоё имя" aria-label="Твоё имя" autocomplete="off" value="${esc(mate.n)}"><button class="btn main">Включить</button></form><div class="dim">Вы видите друг друга: кто где последний раз открывал карту. Имя и место лежат на открытом сервере, прочитать их может кто угодно.</div>`}</div>
+    : `<form id="mateon" class="row" style="margin:8px 0"><input type="text" name="n" class="grow" maxlength="20" placeholder="Твоё имя" aria-label="Твоё имя" autocomplete="off" value="${esc(mate.n)}"><button class="btn main">Включить</button></form><div class="dim">Вы видите друг друга: кто где последний раз открывал карту. Имя, место, уровень и скорость лежат на открытом сервере, прочитать их может кто угодно.</div>`}</div>
     <div class="set"><button class="sw" id="voice" role="switch" aria-checked="${opt.voice}"><span class="grow">Говорить, что дальше</span><i></i></button><div class="dim">Когда ведёт по маршруту. Включи, чтобы услышать пример.</div></div>
     <div class="set"><button class="sw" id="small" role="switch" aria-checked="${opt.hideSmall}"><span class="grow">Скрыть мелкие подъёмники</span><i></i></button><div class="dim">Детские ленты, верёвки и бугели короче 350 м. Маршрут всё равно может пройти через них.</div></div>
     <div class="set">Не работает<br>${koLink() || '<span class="dim">Список пуст. Отметить можно кнопкой «КО» в маршруте или в карточке.</span>'}</div>
     <div class="set">Офлайн<div class="dim" id="off"></div>${home ? '' : '<div class="dim" style="margin-top:6px">На iPhone: «Поделиться» → «На экран „Домой“», потом один раз открой с иконки при интернете и дождись «Карта сохранена».</div>'}</div>
     <p class="dim" style="padding:14px 0">Трассы и подъёмники: OpenStreetMap, ${g.date.split('-').reverse().join('.')}. Высоты: IGN. Часы: расписание курорта на зиму 2026–27. Приложение не знает, что сломалось или закрыто из-за погоды: сверяйся с табло.</p></div>`, true);
   on('.x', back); offText(); on('#ko', koPanel);
-  onMates(); on('#nomate', () => { mate.on = false; store.set('mate', mate); net.set({ loc: { [mate.id]: null } }); net.on = false; drawMates(); settings(); });
+  onMates(); on('#nomate', () => { if (meeting()) leave(); mate.on = false; store.set('mate', mate); net.set({ loc: { [mate.id]: null } }); net.on = false; drawMates(); settings(); });
   const mf = $('#mateon'); if (mf) mf.onsubmit = e => { e.preventDefault(); const n = mf.n.value.trim(); if (!n) return mf.n.focus(); Object.assign(mate, { n, on: true }); store.set('mate', mate); sent = 0; connect(); if (me && Date.now() - me.ts < 60e3) report(); settings(); };
   on('#voice', () => { opt.voice = !opt.voice; store.set('opt', opt); hush(); if (opt.voice) say('Через 100 метров красная', 'Yret'); settings(); });
   on('#small', () => { opt.hideSmall = !opt.hideSmall; store.set('opt', opt); draw('net', netFC()); draw('stations', stationFC()); settings(); });
@@ -500,8 +597,8 @@ function settings() {
 const queue = new Set(); // Safari drops a phrase that waits its turn unless something still refers to it
 function say(...parts) {
   if (!opt.voice || !window.speechSynthesis) return;
-  const ru = t => /[а-яё]/i.test(t), l = [];
-  for (const t of parts.filter(Boolean)) l.length && ru(t) && ru(l.at(-1)) ? l.push(`${l.pop()} ${t}`) : l.push(t); // one breath per language
+  const ru = t => !/[a-zà-ÿœ]/i.test(t), l = [];
+  for (const t of parts.flatMap(t => t?.match(/[^a-zà-ÿœ]+|[^а-яё]+/gi) ?? []).map(t => t.trim()).filter(Boolean)) l.length && ru(t) && ru(l.at(-1)) ? l.push(`${l.pop()} ${t}`) : l.push(t); // one breath per language
   for (const t of l) {
     const u = Object.assign(new SpeechSynthesisUtterance(t), { lang: ru(t) ? 'ru-RU' : 'fr-FR' });
     queue.add(u); u.onend = u.onerror = () => queue.delete(u); speechSynthesis.speak(u);
@@ -515,7 +612,7 @@ function startGuide() {
   if (!navigator.geolocation) return toast('Геолокация недоступна');
   if (watch != null && !gpsWait) { navigator.geolocation.clearWatch(watch); watch = null; }
   guide = { f: follower(plan.steps), way: way(plan), follow: true, dark: false, awake: null, err: '', watch: null, fix: onGuide, draw: drawGuide };
-  opt.fold = true; hush(); say('Веду до', to.name); keepAwake(guide); watchGps(guide); render();
+  opt.fold = true; hush(); say(pair ? 'Встречаемся,' : 'Веду до', to.name); keepAwake(guide); watchGps(guide); render();
 }
 function stopGuide() {
   if (!guide) return; letGo(guide); guide = null; hush(); $('#steps').hidden = true; $('#bgps').setAttribute('aria-pressed', false);
@@ -526,11 +623,13 @@ function onGuide(k) {
   for (const e of s.news) {
     if (e.is === 'next') say(!e.left ? 'Сейчас' : l[s.n].k === 'l' ? l[s.n].down ? 'Внизу' : 'Наверху' : e.left < 75 ? 'Дальше' : `Через ${Math.round(e.left / 50) * 50} метров`, ...aloud(l[e.n]), ...(e.then ? ['потом', ...aloud(l[e.then])] : []));
     if (e.is === 'lost') say(s.found ? 'Ты сошёл с маршрута' : 'Ты не на маршруте');
+    if (e.is === 'done' && meeting()) return arrived();
     if (e.is === 'done') { stopGuide(); say('Приехали'); toast(`Приехали: ${to.name}`, 8000); return render(); }
   }
   if (was.lost !== s.lost && $('#lines')) render();
   chase();
 }
+const finish = () => { const s = guide.f.state; return Date.now() + (s.sec + plan.steps.slice(s.n + 1).filter(x => x.k === 'l').length * opt.queue) * 1000; };
 function chase() { if (guide.follow && !guide.dark && onMap(me.c)) map.easeTo({ center: me.c, zoom: Math.max(14, map.getZoom()), offset: [0, -sheet.offsetHeight / 2], duration: 900 }); }
 /** The two lines of the folded panel, marks in the unfolded list, and the dark screen for the pocket. */
 function drawGuide() {
@@ -541,13 +640,13 @@ function drawGuide() {
   sheet.querySelectorAll('.step').forEach(x => { x.classList.toggle('now', s.found && +x.dataset.n === s.n); x.classList.toggle('past', s.found && +x.dataset.n < s.n); });
   $('#bgps').setAttribute('aria-pressed', guide.follow);
   const box = $('#steps'), was = box.hidden; box.hidden = !guide.dark; if (box.hidden) { if (!was) chase(); return; }
-  const rest = l.slice(s.n + 1).filter(x => x.k === 'l').length * opt.queue, end = new Date(Date.now() + (s.sec + rest) * 1000), p = l[s.n - 1];
+  const p = l[s.n - 1], m = meeting(), inv = invited();
   const more = x => x.k === 'l' ? `${mins(x.sec)}, ${x.h ? `закрывается ${hm(x.h.last)}` : `+${Math.round(x.dz)} м`}` : `${metres(x.len)}, −${Math.abs(Math.round(x.dz))} м`;
-  box.querySelector('.st').textContent = `Шаг ${s.n + 1} из ${l.length}, финиш ≈${hm(end.getHours() * 60 + end.getMinutes())}`;
+  box.querySelector('.st').textContent = `Шаг ${s.n + 1} из ${l.length}, ${m ? 'ты там' : 'финиш'} ${at(finish())}${m ? `\n${palText(m)}` : ''}`;
   box.querySelector('.three').innerHTML = `<div class="was">${p ? `${dot(p)}<span>${esc(title(p))}</span>` : ''}</div>
     <div class="is"><span>${esc(title(a))}</span><small>${dot(a)}${state && !s.lost ? '' : `ещё ${left}`}</small></div>
     <div class="next"><small>Дальше</small><span>${b ? dot(b) + esc(title(b)) : `Финиш: ${esc(to.name)}`}</span>${b ? `<small>${more(b)}</small>` : ''}</div>`;
-  box.querySelector('.note').textContent = state || (guide.awake === false ? 'Экран может погаснуть, и я перестану вести. Отключи автоблокировку в настройках iPhone.' : 'Не гаси экран: без него iPhone не отдаёт GPS.');
+  box.querySelector('.note').textContent = inv ? `${friend(inv.who).n} зовёт встретиться. Нажми «Карта»` : state || (guide.awake === false ? 'Экран может погаснуть, и я перестану вести. Отключи автоблокировку в настройках iPhone.' : 'Не гаси экран: без него iPhone не отдаёт GPS.');
 }
 $('#tomap').onclick = () => { if (guide) { guide.dark = false; drawGuide(); } };
 
